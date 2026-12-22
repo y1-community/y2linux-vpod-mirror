@@ -1,0 +1,85 @@
+# The Classic 2.0.5 guest set
+
+Everything a build needs to run the iPod Classic software in the vPod, tracked
+here so that a fresh clone produces a working Classic guest without an IPSW,
+an installer or a separate download.
+
+| File | What it is | Bytes | SHA-256 |
+| --- | --- | --- | --- |
+| `osos.bin` | Apple's 2.0.5 OS image, decrypted | 10,634,496 | `660eb6ff…` |
+| `reprise.bin` | RepriseOS 0.5.5, the release file (2048-byte header, then the body) | 10,733,560 | `1a172158…` |
+| `release/` | the signed 0.5.5 release manifest, its OS recipe and data blob, and the release key | see `MANIFEST.sha256` | |
+| `extensions/*.rvx` | the extension set the image seeds | see `MANIFEST.sha256` | |
+| `REPRISE-VERSION` | tag, version, body and extension digests of that set | | |
+| `MANIFEST.sha256` | every file above with its digest | | |
+
+`tools/classic-inputs` checks the whole list and fails a build whose guest file
+no longer matches.
+
+## RepriseOS is built from Apple's 2.0.5 OS, on the player too
+
+A RepriseOS release does not ship the OS body. It ships a signed manifest, a
+recipe and a data blob: the recipe pins Apple's decrypted 2.0.5 OS image by
+size and SHA-256, checks 115 runs of its bytes, and lists the release file as
+runs copied from that image, from the data blob, or zero-filled.
+`reprise-assemble` (`firmware/poc/reprise-assemble.c`) applies it, and
+`firmware/poc/tests/test-reprise-assemble.sh` proves that `osos.bin` plus
+`release/` gives exactly `reprise.bin` (and that the manifest signature
+verifies against `release/release-key.pem`).
+
+The 2.0.5 image never changes, so every image that carries it also carries
+`release/` and the key (`/data/podium/guest/classic/release/` and
+`repriseos-release.pem`). On the player, `iridium-reprise-update.sh --update`
+downloads the latest release, checks its signature and digests, builds the
+body there and installs it; `--assemble` rebuilds the body from the kept
+release with no network.
+
+## Which image runs
+
+The runtime starts `reprise.bin` when it is present and falls back to
+`osos.bin`, so two experiences come from the same set:
+
+- **RepriseOS** — the CFW body: Apple's interface with the extensions loaded.
+- **retail OS 2.0.5** — the plain OS image, for comparing behaviour against
+  the unmodified firmware.
+
+Both are the same machine and the same disk. `reprise.bin` is Apple's image
+with the CFW tail appended and its calls redirected into it, which is why the
+OS-side addresses in `docs/CLASSIC-HOOK-MAP.md` hold for both.
+
+## Extensions
+
+From 0.5.5 a release ships no extensions; they are published one by one in
+the RepriseOS extension catalog (revision 17 here). The 0.5.5 core loads a
+package built with SDK 2.12 or later for firmware `0x660eb6ff`, so the older
+SDK 2.6 set no longer loads. `extensions/` holds:
+
+- the **release defaults** from the release's extension policy
+  (album-artists, appearance, clicker-modes, equalizer, eu-volume-limit,
+  file-info, homebrew, iap-auth-bypass), plus `dsp` (equalizer needs it),
+  `lock-screen`, `playback-queue` and `usb-debug`, each the catalog's stable
+  package (digests and tags in `REPRISE-VERSION`);
+- **our own** `wifi`, `bluetooth`, `voice-memos`, `youtube-music`,
+  `reprise-update` (Settings → Update RepriseOS, which asks the Iridium menu to
+  fetch a newer release; see `docs/CLASSIC-REPRISE.md`) and
+  `extension-manager`, built from this project's sources (`firmware/rvx/`
+  and `repriseOS-extensions/extensions/`) against the release's RVX SDK.
+
+The other catalog extensions are not seeded: they have not been run on the
+vPod, and on 2026-12-14 an older `surround` crashed the guest at start.
+
+A build writes both into `/Reprise/Extensions/` of the guest disk, and the
+flash package also seeds them under `/data/podium/guest/classic/extensions/`
+so the player can install them itself after an update.
+
+## What is not tracked, and why
+
+- The **firmware partition image** (`Firmware-38.9.0.5`, 95.7 MB) that carries
+  the OS's fonts and resources. It is extracted from a preserved
+  `iPod_38.2.0.5.ipsw`; a blob that size does not belong in git history.
+  `tools/fetch-classic-firmware` gets it from Apple and checks it, and
+  `make-flash-package.py` puts it in every package that starts RepriseOS or
+  the iPod Classic (it refuses to build one without it).
+- The **loader and firmware modules** a RepriseOS installer also writes to a
+  real iPod's NOR. The vPod boots the OS body directly, and the OS recipe
+  needs only `osos.bin`.

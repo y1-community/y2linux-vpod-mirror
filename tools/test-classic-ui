@@ -1,0 +1,168 @@
+#!/bin/sh
+# test-classic-ui: build the production Classic machine for this host and boot
+# it headless to its first UI frame.
+#
+# The machine is firmware/runner/s5l8702.c + machine.c, the same files the
+# player's runner-y2 is built from. The host build runs the guest through
+# interp.c (cpu.c has no ARM signal context to execute on x86); no second
+# machine and no test-only screen is involved.
+#
+# The body is the tracked guest image. The firmware partition image cannot be
+# tracked (95.7 MB), so this gate fails with the command that obtains it when
+# the cache does not hold it; it never skips. The disk is rebuilt here with
+# tools/make-firmware-disk.py, and its data volume is formatted fresh, so the
+# stock disk image is not an input.
+#
+# Pass: tools/frame-capture reads at least one 320x240 frame from the
+# production frameout pipe at >= 64 colours. No frame is a failure.
+# CLASSIC_UI_KEEP=DIR copies the captured frame and its JSON there.
+set -eu
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+cache="$root/firmware/.cache/classic/qemu"
+body="$root/firmware/guest/classic-2.0.5/reprise.bin"
+firmware="$cache/Firmware-38.9.0.5"
+cc=${CC:-cc}
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT INT TERM
+
+if [ ! -f "$body" ]; then
+    echo "FAIL: test-classic-ui needs the tracked Classic body:" >&2
+    echo "  $body" >&2
+    echo "It is a tracked guest file; restore it from this repository." >&2
+    exit 1
+fi
+if [ ! -f "$firmware" ]; then
+    cat >&2 <<EOF
+FAIL: test-classic-ui needs the Classic firmware partition image:
+  $firmware
+It is 95,735,808 bytes and is not in git. Obtain it from a preserved
+2.0.5 IPSW, or from the release asset, and verify it:
+  tools/fetch-classic-firmware --from /path/to/iPod_38.2.0.5.ipsw
+  tools/fetch-classic-firmware --url <release asset URL>
+  tools/fetch-classic-firmware
+EOF
+    exit 1
+fi
+for tool in mkfs.fat mmd mcopy; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+        echo "FAIL: test-classic-ui needs $tool (dosfstools and mtools)" >&2
+        exit 1
+    fi
+done
+
+echo "test-classic-ui: building the production machine for this host"
+# On a 32-bit ARM host s5l8702.c decodes AAC jobs with the vendored FAAD2
+# objects (ARM hard-float, as build-poc.sh links them); other hosts build
+# without that decoder. There the guest also runs natively, so the binary is
+# linked static at 0x30000000 like runner-y2, which keeps host mappings out of
+# the guest's address ranges.
+faad=
+case $(uname -m) in arm*)
+    faad="$(echo "$root"/firmware/runner/faad/*.o) -static -Wl,-Ttext-segment=0x30000000 -Wl,-z,noseparate-code" ;;
+esac
+# The file list mirrors tools/build-poc.sh's runner-y2 target. The host build
+# compiles the same machine, device and front-end objects.
+(cd "$root/firmware/runner" &&
+    "$cc" -O3 -g -std=gnu99 -D_FILE_OFFSET_BITS=64 -I. \
+        acc.c armemu.c cable.c cpu.c dev_arc.c dev_backlight.c dev_bcm.c dev_dma.c \
+        dev_dwc2.c dev_gpio.c dev_i2c.c dev_i2s.c dev_ide.c dev_soc.c \
+        dev_usb.c disk_extent.c dock.c dram_backing.c frameout.c hle.c \
+        hostprof.c image_patch.c interp.c jit.c machine.c main.c media.c \
+        privtrap.c pv.c rb_root.c s5l8702.c uartc.c usb_bridge.c usb_bridge_dwc2.c usb_classic.c usb_role.c \
+        vcpu.c vdisk.c video.c $faad \
+        -lpthread -lm -o "$tmp/runner-host") ||
+    { echo "FAIL: the host build of the production machine failed"; exit 1; }
+
+echo "test-classic-ui: building the firmware disk"
+python3 "$root/tools/make-firmware-disk.py" "$tmp/disk.img" --minimal-data \
+    --rvx "$root/firmware/guest/classic-2.0.5/extensions" >"$tmp/disk.log" 2>&1 ||
+    { cat "$tmp/disk.log"; echo "FAIL: the firmware disk did not build"; exit 1; }
+
+fifo="$tmp/frames.fifo"
+rm -f "$fifo"
+echo "test-classic-ui: booting the production machine headless"
+(
+    "$root/tools/frame-capture" read "$fifo" --frames 1 --timeout 120 \
+        --min-colors 64 --out "$tmp/frames" --json "$tmp/frames.json" \
+        >"$tmp/capture.log" 2>&1
+    echo $? >"$tmp/capture.status"
+) &
+capture=$!
+sleep 0.5
+
+# The cable is in, as these measurements were taken; a host test must not follow
+# the build machine's own charger (the runner's live cable switch).
+RUNNER_TMP="$tmp/" VPOD_MACHINE=classic VPOD_CLASSIC_RAM_MB=96 VPOD_USB_VBUS=${VPOD_USB_VBUS:-1} \
+    VPOD_EXIT_AFTER_FRAME=1 VPOD_MAX_INSNS=2000000000 \
+    timeout 150 "$tmp/runner-host" "$body" "$tmp/disk.img" \
+    >"$tmp/runner.log" 2>&1 || run_status=$?
+run_status=${run_status:-0}
+wait "$capture" || true
+capture_status=$(cat "$tmp/capture.status" 2>/dev/null || echo 1)
+
+# The runner's stderr holds every instrumented print (VPOD_STORE_DUMP and others),
+# and this script deletes its temp dir, so an instrumented run has no evidence
+# unless it is copied out here. Opt-in: default runs write nothing extra.
+if [ -n "${CLASSIC_UI_RUN_LOG:-}" ]; then
+    mkdir -p "$(dirname "$CLASSIC_UI_RUN_LOG")"
+    cp "$tmp/runner.log" "$CLASSIC_UI_RUN_LOG"
+    echo "test-classic-ui: runner log -> $CLASSIC_UI_RUN_LOG"
+fi
+
+if [ "$capture_status" -ne 0 ]; then
+    tail -30 "$tmp/runner.log"
+    cat "$tmp/capture.log" 2>/dev/null || true
+    echo "FAIL: no UI-grade frame arrived from the production machine"
+    exit 1
+fi
+if [ "$run_status" -ne 0 ]; then
+    tail -30 "$tmp/runner.log"
+    echo "FAIL: the production machine did not stop cleanly (status $run_status)"
+    exit 1
+fi
+
+if [ -n "${CLASSIC_UI_KEEP:-}" ]; then
+    mkdir -p "$CLASSIC_UI_KEEP"
+    cp "$tmp/frames/frame-0001.ppm" "$tmp/frames.json" "$CLASSIC_UI_KEEP/"
+fi
+# The runner names the instruction at which it stopped. Match the stop line it
+# actually prints: an earlier pattern read "cpu: first frame presented at N",
+# which the runner stopped emitting when every run-ending path was given an
+# explicit stop reason, so this gate printed "?" and passed for days while the
+# one performance number it owns went unread.
+frame_insns=$(sed -n 's/^stop: first frame presented, VPOD_EXIT_AFTER_FRAME at \([0-9]*\) instructions$/\1/p' "$tmp/runner.log")
+colours=$(sed -n 's/.*"min_colours": \([0-9]*\).*/\1/p' "$tmp/frames.json")
+echo "test-classic-ui: $(cat "$tmp/capture.log")"
+echo "test-classic-ui: first frame at ${frame_insns:-?} instructions, ${colours:-?} sampled colours"
+
+# Boot cost is the product's start-up time: at the rate the player measures,
+# every 100 M guest instructions here is about 11 seconds of the owner staring
+# at a splash. The count is deterministic to a few hundred instructions between
+# runs, so a ceiling is a real gate rather than a flaky one. Raise CEILING only
+# with a measurement that says why.
+: "${CLASSIC_UI_INSN_CEILING:=900000000}"
+if [ -z "$frame_insns" ]; then
+    echo "FAIL: the runner printed no first-frame instruction count; the stop line changed again"
+    exit 1
+fi
+if [ "$frame_insns" -gt "$CLASSIC_UI_INSN_CEILING" ]; then
+    echo "FAIL: first frame cost $frame_insns instructions, over the $CLASSIC_UI_INSN_CEILING ceiling"
+    exit 1
+fi
+python3 - "$tmp/frames/frame-0001.ppm" <<'PY'
+import sys
+parts = open(sys.argv[1], 'rb').read().split(b'\n', 3)
+w, h = (int(v) for v in parts[1].split())
+px = parts[3]
+seen, order = set(), []
+for i in range(w * h):
+    c = px[3 * i:3 * i + 3]
+    if c not in seen:
+        seen.add(c)
+        if len(order) < 20:
+            order.append(c)
+print(f"test-classic-ui: {len(seen)} exact colours; first {len(order)}: " +
+      " ".join('#' + c.hex() for c in order))
+PY
+echo "test-classic-ui: PASS"

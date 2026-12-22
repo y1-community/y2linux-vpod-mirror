@@ -1,0 +1,67 @@
+# WHEEL_TRACE=1, RevisionOS (reprise) guest on the player, 2026-12-10
+# runner md5 d7e4c676738a320aa5622ea0250fe73c, keys through iridium-testkeys
+#
+# One press, exactly the documented contract on the wire: the anchor at ring
+# position 0, four 2-unit steps (2,4,6,8) with the touch bit set, then the lift
+# at 8 with the touch bit clear. The guest popped every packet.
+wheel: key e touch=1 queue=0 move=8 next=9745109140 now=9745105140
+wheel: pop c000001a pos=0
+wheel: emit c002001a pos=2 touch=1 queue=0
+wheel: pop 8000001a pos=2
+wheel: emit c004001a pos=4 touch=1 queue=0
+wheel: pop c000001a pos=4
+wheel: emit c006001a pos=6 touch=1 queue=0
+wheel: pop 8000001a pos=6
+wheel: emit c008001a pos=8 touch=1 queue=0
+wheel: pop c000001a pos=8
+wheel: emit 8008001a pos=8 touch=0 queue=0
+wheel: pop 8000001a pos=8
+#
+# 20 presses down at 1.2 s each: 21 key bytes (one probe), 151 packets emitted,
+# 140 popped. The guest kept up with the packets but moved the selection only
+# three rows (Music -> Videos -> Photos -> Podcasts), so a press is lost between
+# the guest's read and its own scroll: it folds several waiting packets into one
+# step.
+#
+# Variant rejected on measurement: requiring the FIFO to be empty before the
+# next step (so the guest can never see two packets at once). With the guest
+# busy in boot it never read, the ring position stopped advancing at 0 and the
+# presses piled up:
+# wheel: emit c000023a pos=0 touch=1 queue=0
+# wheel: pop c000023a pos=0
+# wheel: emit c000001a pos=0 touch=1 queue=0
+# wheel: key e touch=1 queue=1 move=0 next=10040033828 now=10063214348
+# wheel: key e touch=1 queue=2 move=0 next=10063744432 now=10067021123
+# So the gate is "a free slot", not "empty".
+
+=== 2026-12-10 eighth pass: interrupt delivery, measured ===
+
+VIC0 line 23 as the guest programmed it, and the hand-off of one detent:
+wheel: read data c000001a pos=28 t=15582204669
+wheel: irq=0 enable=00000001 status=00000000 t=15582204704
+wheel: irq=1 enable=00000001 status=00000001 t=15582209132
+wheel: read data c000001a pos=30 t=15582209306
+wheel: irq=0 enable=00000001 status=00000000 t=15582209328
+wheel: irq=1 enable=00000001 status=00000001 t=15582214149
+wheel: read data c000001a pos=32 t=15582214327
+wheel: irq=0 enable=00000001 status=00000000 t=15582214352
+wheel: irq=1 enable=00000001 status=00000001 t=15582220699
+wheel: read data 8000001a pos=32 t=15582220817
+wheel: irq=0 enable=00000001 status=00000000 t=15582220839
+wheel: irq=1 enable=00000001 status=00000001 t=15600011431
+wheel: read data c000001a pos=32 t=15600014342
+wheel: read data 8000001a pos=32 t=15623483564
+
+Line 23 is enabled for IRQ (fiq=0), the raw line falls within about 150 us of\r
+each raise, and the guest reads every packet about 130 us after the IRQ:
+
+  wheel: irq=1 enable=00000001 status=00000001 t=15515975945
+  wheel: read data c000001a pos=6 t=15515976072   (+127 us)
+  wheel: irq=0 enable=00000001 status=00000000 t=15515976093
+
+irqs: L8=1355 L16=90 L21=45 L23=7 -> the CPU does take the line.
+
+So the interrupt path is correct and is NOT the blocker. What is missing is
+the guest's own sampling of the ring position (service case 3, 0x063A).
+Frame pairs around a detent and around a Select click are byte-identical
+(9a9c4a3a53b7049dd75ada21c7b775c6), so the UI consumes neither.

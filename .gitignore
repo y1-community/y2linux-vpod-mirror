@@ -1,0 +1,136 @@
+# Build outputs and inputs that are not source: blobs live in release assets.
+__pycache__/
+*.pyc
+.DS_Store
+out/
+firmware/.cache/
+firmware/out/
+*.img
+*.ipsw
+*.zip
+*.ko
+*.so
+runner-y2
+
+# Chat attachment copies, kept out of the tree.
+.cloud-attachments/
+
+# ARM programs built by tools/build-poc.sh (or install-vpod.py refuses).
+firmware/poc/podium-conduit
+firmware/poc/podium-emulator
+firmware/poc/podium-library
+firmware/poc/podium-msc
+firmware/poc/podium-radio
+firmware/poc/podium-iap
+firmware/poc/podium-reborn
+firmware/poc/podium-wireless
+firmware/poc/podium-ytauth
+firmware/poc/podium-flagdisk
+firmware/poc/podium-gpu-probe
+firmware/poc/iridium-pointer
+firmware/poc/iridium-splash
+firmware/poc/iridium-panel
+firmware/poc/iridium-voice
+firmware/poc/iridium-testkeys
+firmware/poc/iridium-ipsw
+firmware/poc/iridium-fatmove
+firmware/poc/iridium-rbroot
+firmware/poc/iridium-fatlabel
+firmware/poc/reprise-assemble
+firmware/poc/iridium-screenshot
+# Desktop overlay ELFs and additional built tools
+firmware/poc/iridium-ctld
+firmware/poc/iridium-vncd
+firmware/poc/iridium-youtube
+firmware/poc/iridium-youtube-ctl
+firmware/poc/mkfs.fat
+firmware/poc/desktop-overlay/usr/bin/iridium-ctl
+firmware/poc/desktop-overlay/usr/bin/iridium-y2-settings
+firmware/poc/desktop-overlay/usr/bin/iridium-youtube-desktop
+firmware/poc/desktop-overlay/usr/bin/rofi
+
+# Local reference trees, unpacked inputs and raw captures. These are inputs to
+# the engineering, never part of the product repository; the same rules are
+# kept in .git/info/exclude for this workstation.
+/*-main/
+/*-master/
+/iPod_*/
+/iPodClickWheel*/
+/ipod-*/
+/qemu-*/
+/rom*/
+/PodEmu-master/
+/clicky-master/
+/wifi-enabled-system-rom-for-y2/
+/320-fm*/
+/*.html
+/iPodLinux-SVN-master/
+/podzilla2-master/
+/catch?us?up*on*all*of*this.md
+/Implement*All*of*This*.md*
+/reports/apple-serial-lookup/
+
+# Local archives and device images.
+/*.7z
+/*.zip
+/*.img
+/*.ipsw
+/*.iso
+/*.dmg
+/*.AppImage
+/*.bin
+/*.elf
+
+# Local credentials and SSH material.
+.env
+.env.*
+*.pem
+# RepriseOS's release public key (Ed25519): public, and needed to check releases.
+!firmware/guest/classic-2.0.5/release/release-key.pem
+*.key
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+known_hosts
+authorized_keys
+credentials*
+secrets*
+passwords*
+
+# Local build scratch and logs.
+firmware/.tmp/
+firmware/.venv/
+*.log
+
+# Owner notes and dumps that are not part of the product. The Reality Check
+# notes are a 1.3 MB working document with credentials in it; they are never
+# product material and must never be committed. The pattern has no extension on
+# purpose: the file on disk carries a trailing space after `.md`.
+/Reality*
+/local/
+*.credentials.md
+tools/ipod-sync/ipod-sync
+
+# A capture killed mid-run leaves its scratch copy beside the output.
+.panel-shot.*
+
+# Large sensor captures stay on the workstation; the evidence README names them.
+docs/evidence/**/*.mp4
+
+# Local-only scratch and build mirrors.
+/.cache/
+/core
+.claude/settings.local.json
+firmware/poc/*.mirror
+
+# Guest firmware images: large inputs, never in git (see AGENTS.md 5), except
+# the Classic 2.0.5 OS images a build must have to run retail OS or RepriseOS.
+# Keeping those two out of the tree left a fresh clone unable to boot the
+# Classic guest at all, which is the case a build has to work.
+/firmware/guest/*
+!/firmware/guest/classic-2.0.5/
+firmware/classic/
+
+# RVX build output: rebuilt by tools/build-rvx, carried in firmware/guest.
+firmware/rvx/*/build/

@@ -1,0 +1,7 @@
+wifi = "Wi-Fi"
+scan_networks = "Scan Networks"
+toggle_wifi = "Toggle Wi-Fi"
+connect = "Connect"
+forget = "Forget"
+join = "Join"
+ok = "OK"

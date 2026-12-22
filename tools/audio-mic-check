@@ -1,0 +1,366 @@
+#!/bin/sh
+# Judge the player's audio by listening to it from outside: play real music at
+# a low level and record it with this computer's microphone.
+#
+# Why the microphone is mandatory: the guest's own logs can say "180 KB/s of
+# audio" while what leaves the speaker is noise, a buzz or silence. Only a
+# recording of the air in front of the device says whether a person hears the
+# song. Tests, repairs and iterations on playback therefore all end here.
+#
+# Why the volume stays low: the device sits where people are, so every check
+# plays quietly (15% by default) and the level is re-applied twice a second
+# while recording - a guest that writes its own codec volume cannot raise it
+# mid-check. Nothing in this tool turns the player up.
+#
+# Capture: `arecord` when ALSA is present (the Linux workstation), otherwise
+# ffmpeg's avfoundation input (this Mac, which has no arecord). The analysis
+# uses ffmpeg's own astats, aspectralstats and silencedetect, so numpy is not
+# needed either.
+#
+# Usage:
+#   tools/audio-mic-check [--host USER@HOST] [--seconds N] [--plain N]
+#                         [--play FILE] [--out DIR] [--device DEV|INDEX]
+#                         [--analyse FILE]
+#
+#   --host     the player over SSH (default root@192.168.1.248)
+#   --seconds  capture length in seconds (default 8)
+#   --plain    output level as a percentage, 1..100 (default 15; capped at 40).
+#              On a codec whose Master is linear in dB (the Y2: 0-255 is
+#              -127.5..0 dB), Master is set to the same amplitude in dB
+#              (15% = -16.5 dB) instead of 15% of the register (-108.5 dB).
+#   --play     a real music file *on the player* to play during the capture,
+#              e.g. "/media/sd/Music/Bicep - Glue.mp3". Omit to record whatever
+#              the device is already playing, so a guest's own playback can be
+#              judged without starting anything.
+#   --out      directory for the recording and its report (default
+#              docs/evidence/audio-<UTC stamp>)
+#   --identity SSH key for the player (default ~/.ssh/y2_ed25519 when present)
+#   --device   capture device: an ALSA name for arecord, or the avfoundation
+#              audio index on macOS (default "default" / 0)
+#   --av-audio avfoundation audio index, if --device is not a number (default 0)
+#   --gain     microphone level in percent (default 30; a clipped capture
+#              cannot be judged, and at 100% the capsule overloads)
+#   --allow-room  record even though this computer is playing audio (the
+#              microphone would hear that as well; off by default)
+#   --analyse  judge an existing recording instead of capturing one; no SSH,
+#              no player and no microphone are touched
+#
+# The verdict is one of: music, noise, silence, stutter, clipped. Exit status is
+# 0 for music, 1 for noise/stutter/clipped, 2 for silence/quiet, and 3 when the
+# capture or the analysis could not run at all - never a pass for an unmeasured
+# run.
+#
+# Analysis: the recording's level (astats RMS and peak), its spectral flatness
+# (how close the spectrum is to uniform - broadband noise is flat, music is
+# not), its spectral crest (music peaks in a few bands, hiss does not), the
+# level of a low and a high band, and silences long enough to be a dropout.
+set -u
+
+HOST=root@192.168.1.248
+SECONDS_CAP=8
+PLAIN=15
+PLAY=
+OUT=
+DEVICE=default
+AV_AUDIO=0
+IDENTITY=$HOME/.ssh/y2_ed25519
+GAIN=30
+ALLOW_ROOM=0
+ANALYSE=
+
+die() { echo "audio-mic-check: $*" >&2; exit 3; }
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --host) HOST=${2:?--host needs a value}; shift 2 ;;
+        --seconds) SECONDS_CAP=${2:?--seconds needs a value}; shift 2 ;;
+        --plain) PLAIN=${2:?--plain needs a value}; shift 2 ;;
+        --play) PLAY=${2:?--play needs a value}; shift 2 ;;
+        --out) OUT=${2:?--out needs a value}; shift 2 ;;
+        --identity) IDENTITY=${2:?--identity needs a value}; shift 2 ;;
+        --device) DEVICE=${2:?--device needs a value}; shift 2 ;;
+        --av-audio) AV_AUDIO=${2:?--av-audio needs a value}; shift 2 ;;
+        --gain) GAIN=${2:?--gain needs a value}; shift 2 ;;
+        --allow-room) ALLOW_ROOM=1; shift ;;
+        --analyse) ANALYSE=${2:?--analyse needs a file}; shift 2 ;;
+        -h|--help) awk 'NR > 2 && /^set -u/{exit} NR > 2{sub(/^# ?/, ""); print}' "$0"; exit 0 ;;
+        *) die "unknown option $1" ;;
+    esac
+done
+
+case "$SECONDS_CAP" in ''|*[!0-9]*) die "--seconds must be a whole number" ;; esac
+[ "$SECONDS_CAP" -ge 1 ] && [ "$SECONDS_CAP" -le 120 ] ||
+    die "--seconds must be between 1 and 120"
+case "$PLAIN" in ''|*[!0-9]*) die "--plain must be a whole number" ;; esac
+[ "$PLAIN" -ge 1 ] || die "--plain must be at least 1%"
+# The cap is the point of the tool: a check must never surprise the room.
+[ "$PLAIN" -gt 40 ] && PLAIN=40
+# The same level as amplitude in dB, for a codec whose Master is linear in dB
+# (the Y2: 0-255 = -127.5..0 dB, where 15% of the register is -108.5 dB and
+# silent). LC_ALL=C keeps the decimal point so amixer accepts the value.
+PLAIN_DB=$(LC_ALL=C awk -v p="$PLAIN" 'BEGIN { printf "%.1f", 20 * log(p / 100) / log(10) }')
+
+command -v ffmpeg >/dev/null 2>&1 || die "no ffmpeg on this computer"
+
+stamp=$(date -u +%Y%m%dT%H%M%SZ)
+[ -n "$OUT" ] || OUT="docs/evidence/audio-$stamp"
+mkdir -p "$OUT" || die "cannot create $OUT"
+wav="$OUT/capture.wav"
+report="$OUT/report.txt"
+
+# Judging an existing recording is the analysis alone: it touches no player and
+# no microphone, which is what a test of this tool needs.
+if [ -n "$ANALYSE" ]; then
+    [ -f "$ANALYSE" ] || die "no such recording: $ANALYSE"
+    wav=$ANALYSE
+else
+    if command -v arecord >/dev/null 2>&1; then
+        CAPTURE=arecord
+    elif [ "$(uname -s)" = Darwin ]; then
+        CAPTURE=ffmpeg
+    else
+        die "no capture tool: install arecord (ALSA) or ffmpeg (avfoundation)"
+    fi
+
+    if [ -f "$IDENTITY" ]; then
+        ssh="ssh -i $IDENTITY -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=10"
+    else
+        ssh="ssh -o BatchMode=yes -o ConnectTimeout=10"
+    fi
+    # One SSH call per action keeps the player's shell out of the record.
+    $ssh "$HOST" true 2>/dev/null || die "cannot reach $HOST over SSH"
+    # A player left running by an earlier check would start talking under this one.
+    $ssh "$HOST" "pkill -f 'aplay.*mic-check' 2>/dev/null" >/dev/null 2>&1 || true
+
+    # Every output the player may use is set, so a route change during the check
+    # cannot open a full-volume one. A Bluetooth sink keeps its own level in
+    # bluealsa and is not touched here: keep the headset's own volume low instead.
+    # Set Master by the amplitude in dB that --plain means; a card without dB
+    # support keeps the percentage (see PLAIN_DB above).
+    level() {
+        $ssh "$HOST" "amixer -q sset Master -- '${PLAIN_DB}dB' 2>/dev/null || amixer -q sset Master '$PLAIN'% 2>/dev/null
+            for c in PCM Speaker Headphone; do
+                amixer -q sset \"\$c\" '$PLAIN'% 2>/dev/null
+            done"
+        return 0
+    }
+
+    # Start quiet: the player is told its level before anything plays, so no
+    # track starts at the volume it had last time.
+    level
+
+    play_pid=
+    if [ -n "$PLAY" ]; then
+        $ssh "$HOST" "test -f '$PLAY'" 2>/dev/null || die "no such file on the player: $PLAY"
+        # aplay decodes nothing but raw f32 here, so only a WAV can be played
+        # this way; for a compressed track, start it on the device and omit
+        # --play, so the guest's own decoder is what is judged.
+        case "$PLAY" in
+            *.wav|*.WAV)
+                $ssh "$HOST" "aplay -q -B 120000 '$PLAY'" >/dev/null 2>&1 &
+                play_pid=$!
+                ;;
+            *)
+                die "only a WAV can be played here: pass a .wav on the player, or start the song on the device itself and omit --play"
+                ;;
+        esac
+    fi
+
+    # The microphone hears the room, not only the player. A computer playing
+    # music next to it would be judged instead of the device, so that case is
+    # refused unless the caller knows and says so.
+    # A muted or suspended output is not heard, so muting the computer for the
+    # duration (and restoring it after) is the normal way to prepare a check;
+    # only a stream on an audible output is a contamination.
+    audible_sinks() {
+        pactl list sinks 2>/dev/null | awk '
+            /^Sink #[0-9]+/ { id = substr($2, 2) ; mute[id] = 0 ; down[id] = 0 }
+            /Mute: yes/ { mute[id] = 1 }
+            /State: SUSPENDED/ { down[id] = 1 }
+            END { for (i in mute) if (!mute[i] && !down[i]) print i }'
+    }
+    audible_streams() {
+        pactl list short sink-inputs 2>/dev/null | while read -r idx sink rest; do
+            case " $(audible_sinks) " in
+                *" $sink "*) echo "$idx $sink $rest" ;;
+            esac
+        done
+    }
+    if [ "$ALLOW_ROOM" = 0 ] && command -v pactl >/dev/null 2>&1; then
+        loud=$(audible_streams)
+        if [ -n "$loud" ]; then
+            echo "$loud" | sed 's/^/  /' >&2
+            die "this computer is playing audio, so the microphone would hear it; mute it or pass --allow-room"
+        fi
+    fi
+
+    # The microphone level is set once, before recording: a capsule at 100% clips
+    # on a device that is only a metre away, and a clipped capture proves nothing.
+    if command -v amixer >/dev/null 2>&1; then
+        for card in 1 0; do
+            amixer -q -c "$card" sset Capture "$GAIN%" 2>/dev/null && break
+        done
+    fi
+
+    # Record first, then let the player go, so the start of the song is captured.
+    case "$CAPTURE" in
+        arecord)
+            arecord -q -D "$DEVICE" -f S16_LE -r 44100 -c 2 -d "$SECONDS_CAP" "$wav" &
+            ;;
+        ffmpeg)
+            # avfoundation audio-only input: ":0" is the default audio device.
+            case "$DEVICE" in
+                ''|*[!0-9]*) index=$AV_AUDIO ;;
+                *) index=$DEVICE ;;
+            esac
+            ffmpeg -hide_banner -loglevel error -nostdin -f avfoundation \
+                -i ":$index" -ac 1 -ar 48000 -t "$SECONDS_CAP" -y "$wav" &
+            ;;
+    esac
+    rec_pid=$!
+
+    # Keep the level down for the whole capture: a guest's codec write, a volume
+    # key or a Bluetooth fallback must not raise the device under the recording.
+    (
+        while kill -0 "$rec_pid" 2>/dev/null; do
+            level
+            sleep 1
+        done
+    ) &
+
+    wait "$rec_pid"
+    rec_rc=$?
+    # Stop the player's own player, not only the SSH call that started it: a
+    # backgrounded ssh returns while aplay keeps going, and the next check would
+    # record the tail of this one.
+    if [ -n "$play_pid" ]; then
+        kill "$play_pid" 2>/dev/null
+        wait "$play_pid" 2>/dev/null
+        $ssh "$HOST" "pkill -f 'aplay.*$(basename "$PLAY")' 2>/dev/null" >/dev/null 2>&1
+    fi
+    [ "$rec_rc" -eq 0 ] || die "the microphone capture failed ($CAPTURE rc=$rec_rc)"
+    [ -s "$wav" ] || die "the microphone recorded nothing"
+fi
+
+python3 - "$wav" "$report" "$SECONDS_CAP" "$PLAIN" "$PLAIN_DB" <<'PY'
+"""Judge a recording with ffmpeg's own filters; no numpy, no hand-written FFT."""
+import re
+import subprocess
+import sys
+import wave
+
+wav, report, secs, plain, plain_db = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
+
+# The real length of this recording, not the requested one: --analyse can be
+# given a file of any length, and an edge silence is judged against it.
+try:
+    with wave.open(wav) as w:
+        duration = w.getnframes() / float(w.getframerate())
+except Exception:
+    duration = float(secs)
+
+
+def ffmpeg(args):
+    """Run ffmpeg and return both streams: filters print to stderr or stdout."""
+    out = subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", "-nostats", "-i", wav] + args,
+                         capture_output=True, text=True)
+    return out.stdout + "\n" + out.stderr
+
+
+def one(pattern, text, default=0.0):
+    """Return the first number after a label, or a default when it is absent."""
+    m = re.search(pattern + r":?\s*(-?[0-9.]+)", text)
+    return float(m.group(1)) if m else default
+
+
+# astats prints a per-channel block and then an "Overall" block; the overall
+# numbers are the ones a mono or stereo capture should be judged on.
+stats = ffmpeg(["-af", "astats=metadata=1:reset=0", "-f", "null", "-"])
+overall = stats[stats.rfind("Overall"):] if "Overall" in stats else stats
+rms_db = one(r"RMS level dB", overall, -120.0)
+peak_db = one(r"Peak level dB", overall, -120.0)
+
+# Spectral flatness and crest: one value per frame, averaged over the capture.
+spectral = ffmpeg(["-af", "aspectralstats=measure=flatness+crest,ametadata=mode=print:file=-",
+                   "-f", "null", "-"])
+flat_vals = [float(v) for v in re.findall(r"flatness=([0-9.]+)", spectral)]
+crest_vals = [float(v) for v in re.findall(r"crest=([0-9.]+)", spectral)]
+flatness = sum(flat_vals) / len(flat_vals) if flat_vals else 1.0
+crest = sum(crest_vals) / len(crest_vals) if crest_vals else 0.0
+
+# A band split says whether the energy is where a song or a hiss lives.
+def band(lo, hi):
+    text = ffmpeg(["-af", "highpass=f=%d,lowpass=f=%d,astats=metadata=1:reset=0" % (lo, hi),
+                   "-f", "null", "-"])
+    part = text[text.rfind("Overall"):] if "Overall" in text else text
+    return one(r"RMS level dB", part, -120.0)
+
+low_db = band(100, 400)
+high_db = band(4000, 10000)
+
+# Silences of 20 ms or more inside the recording: the listening end's view of
+# a stutter. A silence at the start or the end is the room before or after the
+# song, and one that covers the whole file is the "silence" verdict, not a
+# dropout, so neither is counted here. The gate is -55 dB because the check is
+# deliberately quiet: a real but soft song must not read as a gap.
+silence = ffmpeg(["-af", "silencedetect=noise=-55dB:d=0.02", "-f", "null", "-"])
+starts = [float(v) for v in re.findall(r"silence_start: ([0-9.]+)", silence)]
+ends = [float(v) for v in re.findall(r"silence_end: ([0-9.]+)", silence)]
+gaps = []
+for start, end in zip(starts, ends):
+    if start > 0.05 and end < duration - 0.05:
+        gaps.append(max(0.0, (end - start) * 1000.0))
+longest_gap = max(gaps) if gaps else 0.0
+
+# Full scale for a moment is a clipped capture, and a clipped shape proves
+# nothing about the song.
+clipped = 1.0 if peak_db > -0.1 else 0.0
+
+if clipped:
+    verdict, code = "clipped", 1
+elif rms_db < -55:
+    verdict, code = "silence", 2
+elif longest_gap > 80.0:
+    verdict, code = "stutter", 1
+elif flatness > 0.40 and crest < 6:
+    verdict, code = "noise", 1
+else:
+    verdict, code = "music", 0
+
+# A room floor above -45 dBFS masks a quiet device: the microphone is mostly
+# hearing the room, so the verdict is not a judgement of the player. Say that
+# in the report instead of letting a fan read as a song.
+room_loud = rms_db > -45.0 and verdict != "silence"
+
+lines = [
+    "audio-mic-check  " + sys.argv[0].rsplit("/", 1)[-1],
+    "capture      %s (%.1f s)" % (wav, duration),
+    "output level %s%% (%s dB amplitude; re-applied every second while recording)" % (plain, plain_db),
+    "level        RMS %.1f dBFS, peak %.1f dBFS" % (rms_db, peak_db),
+    "flatness     %.3f (1.0 is white noise, music is far below)" % flatness,
+    "crest        %.1f (music peaks in a few bands, hiss does not)" % crest,
+    "bands        low 100-400 Hz %.1f dBFS, high 4-10 kHz %.1f dBFS" % (low_db, high_db),
+    "clipping     %.3f%% of samples at full scale" % (clipped * 100.0),
+    "dropouts     %d over %.1f s, longest %.0f ms" % (len(gaps), duration, longest_gap),
+    "room floor   %s" % ("too loud for a quiet check (RMS above -45 dBFS): reduce the "
+                         "room noise or raise the device a little" if room_loud
+                         else "quiet enough"),
+    "verdict      %s%s" % (verdict,
+        " (very quiet; raise the device a little for the next check)"
+        if verdict == "music" and rms_db < -40 else ""),
+]
+text = "\n".join(lines) + "\n"
+with open(report, "w") as f:
+    f.write(text)
+sys.stdout.write(text)
+if verdict == "noise":
+    sys.stdout.write("the device is playing noise: this is a hiss, not the song\n")
+elif verdict == "stutter":
+    sys.stdout.write("the recording breaks: %d dropout(s), longest %.0f ms\n"
+                     % (len(gaps), longest_gap))
+elif verdict == "clipped":
+    sys.stdout.write("the capture clipped: lower --gain (or the device's level) and run it again\n")
+elif verdict == "music":
+    sys.stdout.write("the microphone hears music, not broadband noise\n")
+sys.exit(code)
+PY

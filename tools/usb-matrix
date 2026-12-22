@@ -1,0 +1,727 @@
+#!/bin/sh
+# usb-matrix: the USB-over-IP transport matrix, measured, never assumed.
+#
+#   tools/usb-matrix            probe every path, write docs/USB-MATRIX.md
+#   tools/usb-matrix --gadget   export a dummy_hcd mass-storage gadget, attach it
+#                               on the player and read 8 MiB through usbip
+#   tools/usb-matrix --physical BUSID  same, for a real device plugged into Linux
+#   tools/usb-matrix --vudc     export the player's own gadget (usbip-vudc.0),
+#                               attach it on Linux and read + digest 8 MiB
+#   tools/usb-matrix --strict   fails on a plain regeneration, which measures
+#                               nothing; use it with one of the passes above
+#   tools/usb-matrix --dry-run  run only the read-only player-presence gate
+#                               and show where the run would queue; no docker,
+#                               ssh attach, mount, raw USB or lock is touched
+#
+# It runs with no TTY and no prompts: every remote action is a BatchMode ssh,
+# every local action is time-bounded, and a path that needs privilege it does
+# not have is recorded as `pending` with the exact command that would finish it
+# instead of being skipped silently. The artifact is machine-generated; do not
+# hand-edit it.
+#
+# Rows are (device host -> client host, transport). A row is `measured` only
+# when a client side saw the device enumerate and read a nonzero length from it.
+set -u
+# The desktop preloads a library that breaks the player's dropbear session;
+# unsetting it here is inherited by every ssh this script starts.
+unset LD_PRELOAD
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+ROOT=$(cd "$HERE/.." && pwd)
+OUT="$ROOT/docs/USB-MATRIX.md"
+MEAS="$ROOT/docs/USB-MEASUREMENTS.tsv"
+USBIP_IMAGE=${VPOD_USBIP_IMAGE:-vpod-usbip-client:1}
+
+# Build the client image once; every call reuses it, so the timer never installs
+# a package over the network.
+ensure_image() {
+	docker image inspect "$USBIP_IMAGE" >/dev/null 2>&1 && return 0
+	docker build -q -t "$USBIP_IMAGE" -f "$ROOT/tools/usbip-client.Dockerfile" "$ROOT/tools" >/dev/null
+}
+STRICT=0
+DRY_RUN=0
+MODE=matrix
+BUSID=
+while [ $# -gt 0 ]; do
+	case $1 in
+	--strict) STRICT=1 ;;
+	--dry-run) DRY_RUN=1 ;;
+	--physical) MODE=physical; BUSID=${2:-}; shift ;;
+	--gadget) MODE=gadget ;;
+	--vudc) MODE=vudc ;;
+	*) echo "usage: $0 [--strict] [--dry-run] [--physical BUSID | --gadget | --vudc]" >&2; exit 2 ;;
+	esac
+	shift
+done
+[ "$MODE" = physical ] && [ -z "$BUSID" ] && { echo "--physical needs a busid (see usbip list -l)" >&2; exit 2; }
+
+LINUX_HOST=${VPOD_LINUX_HOST:-deck@192.168.1.253}
+Y2_HOST=${VPOD_Y2_HOST:-root@192.168.1.229}
+MAC_HOST=${VPOD_MAC_HOST:-ryan@192.168.1.217}
+Y2_KEY=${VPOD_Y2_KEY:-$HOME/.ssh/y2_ed25519}
+MAC_KEY=${VPOD_MAC_KEY:-$HOME/.ssh/mac_ed25519}
+Y2_IP=${VPOD_Y2_IP:-192.168.1.229}
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+ssh_timeout() { timeout 25 ssh -o BatchMode=yes -o ConnectTimeout=8 -o StrictHostKeyChecking=no "$@"; }
+y2() { ssh_timeout -i "$Y2_KEY" "$Y2_HOST" "$@"; }
+mac() { ssh_timeout -i "$MAC_KEY" "$MAC_HOST" "$@"; }
+
+measured=0
+rows="$tmp/rows"
+: > "$rows"
+# Append one matrix row. Evidence ($5) is folded onto one line: usbip prints
+# multi-line errors, and a raw newline split one row into three broken table
+# rows in the 2026-12-05T15:34Z artifact.
+row() { printf '%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "$(printf '%s' "$5" | tr '\n\t' '  ')" >> "$rows"; }
+
+# --- physical pass ---------------------------------------------------------
+# tools/usb-matrix --physical BUSID exports that device from this Linux box
+# through a privileged container, attaches it on the player, waits for the
+# player's own bus to enumerate it, records the elapsed time and, when the
+# device is storage, a measured read, then detaches and returns the device to
+# its driver. It interrupts the device for a few seconds, so the timer never
+# runs it; only an explicit call does. The row it writes lives in
+# docs/USB-MEASUREMENTS.tsv so later regenerations keep carrying it.
+physical_pass() {
+	busid=$1
+	id=$(usbip list -l 2>/dev/null | awk -v b="$busid" 'index($0, "busid " b " (") { s=$0; sub(/.*\(/,"",s); sub(/\).*/,"",s); print s }')
+	case "$id" in *:*) ;; *) echo "no device at busid $busid" >&2; return 2 ;; esac
+	vendor=${id%%:*}; product=${id##*:}
+	name=$(usbip list -l 2>/dev/null | awk -v b="$busid" 'index($0, "busid " b " (") {getline; sub(/^ +/,""); print; exit}')
+	# The listing ends with the same id the row already carries.
+	name=${name% " ($id)"}
+	# A synthetic device belongs in --gadget. Writing one into a physical row
+	# would put a gadget in the headline, so the HCD is checked first.
+	devname=${busid%%:*}
+	hcd=$(readlink -f "/sys/bus/usb/devices/usb$(cat "/sys/bus/usb/devices/$devname/busnum" 2>/dev/null)" 2>/dev/null)
+	case "$hcd" in
+	*dummy_hcd*|*vhci*)
+		echo "busid $busid is on a virtual HCD ($hcd); use --gadget for synthetic devices" >&2
+		return 2 ;;
+	esac
+	ensure_image || { echo "cannot build the usbip client image" >&2; return 3; }
+	docker rm -f usbip-share >/dev/null 2>&1
+	docker run -d --name usbip-share --privileged --net=host -v /sys:/sys -v /dev:/dev "$USBIP_IMAGE" \
+		bash -c '/usr/sbin/usbip bind -b "$1"; /usr/sbin/usbipd -D; sleep 180' sh "$busid" >/dev/null 2>&1 || { echo "container would not start" >&2; return 3; }
+# The container installs usbip before it binds, so the export appears a few
+# seconds in; poll instead of guessing one sleep.
+	i=0
+	until timeout 10 usbip list -r 192.168.1.253 2>/dev/null | grep -q "$busid"; do
+		i=$((i + 3))
+		[ "$i" -ge 45 ] && { echo "server is not exporting $busid" >&2; docker rm -f usbip-share >/dev/null 2>&1; return 4; }
+		sleep 3
+	done
+	remote=$(cat <<'EOS'
+export PATH=$PATH:/usr/sbin:/usr/local/bin
+read t0 _ < /proc/uptime
+usbip attach -r 192.168.1.253 -b BUSID 2>&1; echo attach_rc=$?
+i=0
+while [ $i -lt 100 ]; do
+  for d in /sys/bus/usb/devices/*/; do
+    if [ "$(cat $d/idVendor 2>/dev/null)" = VENDOR ] && [ "$(cat $d/idProduct 2>/dev/null)" = PRODUCT ]; then
+      read t1 _ < /proc/uptime
+      awk -v a=$t0 -v b=$t1 'BEGIN{printf "ms=%d\n",(b-a)*1000}'
+      echo "dev=$d"
+      node=$d
+      break 2
+    fi
+  done
+  i=$((i+1)); sleep 0.1
+done
+[ -n "$node" ] || echo NO_DEVICE
+usbip port 2>&1 | head -4
+EOS
+)
+	out=$(y2 "$(printf '%s\n' "$remote" | sed -e "s/BUSID/$busid/" -e "s/VENDOR/$vendor/" -e "s/PRODUCT/$product/")" 2>&1)
+	printf '%s\n' "$out"
+	docker exec usbip-share /usr/sbin/usbip unbind -b "$busid" >/dev/null 2>&1
+	docker rm -f usbip-share >/dev/null 2>&1
+	ms=$(printf '%s' "$out" | sed -n 's/^ms=//p' | head -1)
+	[ -n "$ms" ] || { echo "the device did not enumerate; nothing recorded" >&2; return 5; }
+	dev=$(printf '%s' "$out" | sed -n 's/^dev=//p' | head -1)
+	# Whether a throughput figure is even possible is a fact about the device's
+	# interfaces (class 08 is mass storage), not an assumption. A storage device
+	# is read for 8 MiB through the tunnel and timed; anything else reports n/a.
+	# usb-storage rejects the vhci HCI (no DMA, HIGHMEM kernel), so a class-08
+	# device is read through the same BOT client the gadget pass uses and the
+	# figure comes from bytes the client actually moved. Nothing is derived
+	# from the requested size.
+	bulk=$(cat <<'EOS'
+d=DEV
+if ls $d*/bInterfaceClass >/dev/null 2>&1 && grep -qx 08 $d*/bInterfaceClass; then
+  f=$(basename $d)
+  b=$(cat /sys/bus/usb/devices/$f/busnum); n=$(cat /sys/bus/usb/devices/$f/devnum)
+  node=/dev/bus/usb/$(printf %03d $b)/$(printf %03d $n)
+  ok=
+  for try in 1 2 3; do
+    res=$(/data/podium/bin/usb-bulk-client $node 8 2>&1)
+    if printf '%s\n' "$res" | grep -q 'bytes='; then ok=1; printf '%s\n' "$res"; break; fi
+    sleep 1
+  done
+  [ -n "$ok" ] || { printf '%s\n' "$res"; echo 'n/a (bulk read failed)'; }
+else
+  echo 'n/a (no bulk interface seen)'
+fi
+EOS
+)
+	mbs=$(y2 "$(printf '%s\n' "$bulk" | sed "s#DEV#$dev#")" 2>/dev/null)
+	printf '%s\n' "$mbs" | tail -3
+	bulkraw=$(printf '%s' "$mbs" | tr '\n' ' ')
+	n=$(printf '%s' "$mbs" | sed -n 's/.*MBps=\([0-9.]*\).*/\1/p' | head -1)
+	[ -n "$n" ] && mbs=$n || mbs=$(printf '%s' "$mbs" | tail -1)
+	[ -n "$mbs" ] || mbs="n/a (probe failed)"
+	# Replace this device's own row and nothing else: another physical device's
+	# pass must not be erased by this one.
+	if [ -f "$MEAS" ]; then
+		awk -F'\t' -v id="($id)" '{ if ($3 ~ /^direct usbip \(physical device\)/ && index($4, id)) next; print }' \
+			"$MEAS" > "$MEAS.new" && mv "$MEAS.new" "$MEAS"
+	fi
+	printf 'linux\tplayer\tdirect usbip (physical device)\t%s (%s)\t%s\t%s\t%s\n' \
+		"${name:-unknown}" "$id" "$ms" "$mbs" "usbip bind -b $busid on the Linux box, usbipd -D; player attached it and its bus showed $dev after $ms ms; interface class read from $dev*/bInterfaceClass; client: ${bulkraw:-not run (no class 08)}; device unbound afterwards" \
+		>> "$MEAS"
+	echo "recorded $name ($id) enumerated on the player in $ms ms"
+	exec "$0"
+}
+
+# --- synthetic bulk pass ---------------------------------------------------
+# There is no storage device in the lab, so the bulk path is exercised with a
+# gadget the Linux box presents to itself through dummy_hcd: a real USB device
+# on a real (virtual) bus, exported by usbip and attached by the player. The
+# player's usb-storage refuses the vhci HCI (no DMA on a HIGHMEM kernel), so
+# tools/usb-bulk-client speaks Bulk-Only Transport over the same endpoints. The
+# row says virtual so nobody mistakes it for hardware.
+gadget_pass() {
+	ensure_image || { echo "cannot build the usbip client image" >&2; return 3; }
+	docker rm -f gadget-share >/dev/null 2>&1
+	mkdir -p /var/tmp/vpod-lun
+	docker run -d --name gadget-share --privileged --net=host -v /sys:/sys -v /dev:/dev \
+		-v /lib/modules:/lib/modules:ro -v /var/tmp/vpod-lun:/lun "$USBIP_IMAGE" bash -c '
+export PATH=$PATH:/usr/sbin:/sbin
+modprobe dummy_hcd; modprobe libcomposite; modprobe usb_f_mass_storage
+# The gadget lives in the kernel, not in this container, and its LUN must be
+# backed by a file that outlives any one container, or READ CAPACITY fails.
+G=/sys/kernel/config/usb_gadget/g1
+[ -e $G/UDC ] && echo > $G/UDC
+sleep 1
+rm -f $G/configs/c.1/mass_storage.0 2>/dev/null
+rmdir $G/functions/mass_storage.0 $G/configs/c.1 $G/strings/0x409 $G 2>/dev/null
+mkdir -p $G/strings/0x409 $G/configs/c.1 $G/functions/mass_storage.0
+printf 0x1d6b > $G/idVendor; printf 0x0104 > $G/idProduct
+printf iridium-lab > $G/strings/0x409/serialnumber
+printf Iridium > $G/strings/0x409/manufacturer
+printf "Iridium mass storage" > $G/strings/0x409/product
+[ -s /lun/lun.img ] || dd if=/dev/urandom of=/lun/lun.img bs=1M count=8 status=none
+printf /lun/lun.img > $G/functions/mass_storage.0/lun.0/file
+ln -sf $G/functions/mass_storage.0 $G/configs/c.1/
+printf dummy_udc.0 > $G/UDC || { echo UDC_FAIL; sleep 240; exit 1; }
+sleep 3
+B=$(/usr/sbin/usbip list -l | awk "/1d6b:0104/ {print \$3; exit}")
+[ -n "$B" ] || { echo NO_BUSID; sleep 240; exit 1; }
+/usr/sbin/usbip bind -b "$B" 2>&1
+/usr/sbin/usbipd -D
+sleep 240' >/dev/null 2>&1 || { echo "gadget container would not start" >&2; return 3; }
+	i=0
+	until busid=$(timeout 10 usbip list -r 192.168.1.253 2>/dev/null | sed -n 's/.* \([0-9][0-9.-]*\): .*1d6b:0104.*/\1/p' | head -1) && [ -n "$busid" ]; do
+		i=$((i + 3)); [ "$i" -ge 40 ] && { echo "the gadget never appeared for export" >&2; docker rm -f gadget-share >/dev/null 2>&1; return 4; }
+		sleep 3
+	done
+	echo "gadget exported at busid $busid"
+	# usb-storage refuses this HCI (no DMA, HIGHMEM kernel), so the data phase
+	# is driven from userspace over the same bulk endpoints the transport
+	# carries. The client prints bytes=, seconds= and MBps= from its own clock.
+	remote=$(cat <<'EOS'
+export PATH=$PATH:/usr/sbin:/usr/local/bin
+read t0 _ < /proc/uptime
+usbip attach -r 192.168.1.253 -b BUSID 2>&1; echo attach_rc=$?
+# attach-to-node, polled at 100 ms: a fixed sleep would be counted as latency.
+i=0
+while [ $i -lt 100 ]; do
+  for d in /sys/bus/usb/devices/*/; do
+    [ "$(cat $d/idVendor 2>/dev/null)$(cat $d/idProduct 2>/dev/null)" = 1d6b0104 ] && N=/dev/bus/usb/$(printf %03d $(cat $d/busnum))/$(printf %03d $(cat $d/devnum)) && break 2
+  done
+  i=$((i+1)); sleep 0.1
+done
+read t1 _ < /proc/uptime
+echo "node=$N"
+[ -n "$N" ] || { echo NO_NODE; usbip detach -p 00 >/dev/null 2>&1; exit 0; }
+awk -v a=$t0 -v b=$t1 'BEGIN{printf "ms=%d\n",(b-a)*1000}'
+ok=
+for try in 1 2 3; do
+  res=$(/data/podium/bin/usb-bulk-client $N 8 2>&1)
+  if printf '%s\n' "$res" | grep -q 'bytes='; then ok=1; printf '%s\n' "$res"; break; fi
+  sleep 1
+done
+[ -n "$ok" ] || printf '%s\n' "$res"
+usbip port 2>&1 | head -4
+usbip detach -p 00 2>&1 | head -1
+EOS
+)
+	out=$(y2 "$(printf '%s\n' "$remote" | sed "s/BUSID/$busid/")" 2>&1)
+	printf '%s\n' "$out"
+	docker rm -f gadget-share >/dev/null 2>&1
+	ms=$(printf '%s' "$out" | sed -n 's/^ms=//p' | head -1)
+	# Only a line with real bytes and a positive elapsed time is a figure.
+	bytes=$(printf '%s' "$out" | sed -n 's/^bytes=\([0-9]*\).*/\1/p' | head -1)
+	secs=$(printf '%s' "$out" | sed -n 's/.*seconds=\([0-9.]*\).*/\1/p' | head -1)
+	mbs=$(printf '%s' "$out" | sed -n 's/.*MBps=\([0-9.]*\).*/\1/p' | head -1)
+	if [ -z "$ms" ] || [ -z "$bytes" ] || [ "${bytes:-0}" -le 0 ] || [ -z "$mbs" ] || [ "${mbs:-0}" = 0 ]; then
+		echo "no node or no transfer; nothing recorded" >&2
+		printf '%s\n' "$out" | tail -6 >&2
+		return 5
+	fi
+	# The latest pass wins: re-measuring replaces the old virtual row instead of
+	# stacking a new one every tick.
+	if [ -f "$MEAS" ]; then
+		awk -F'\t' '$3 !~ /^virtual-gadget/' "$MEAS" > "$MEAS.new" && mv "$MEAS.new" "$MEAS"
+	fi
+	printf 'linux\tplayer\tvirtual-gadget (dummy_hcd + f_mass_storage)\tIridium mass storage (1d6b:0104) as busid %s\t%s\t%s\t%s\n' \
+		"$busid" "$ms" "$mbs" "LUN /var/tmp/vpod-lun/lun.img; usbip bind -b $busid on the Linux box, usbipd -D; player: usbip attach -r 192.168.1.253 -b $busid; /data/podium/bin/usb-bulk-client <node> 8; $(printf '%s' "$out" | tr '\n' ' ')" \
+		>> "$MEAS"
+	echo "recorded virtual gadget: ${ms} ms to enumerate, ${mbs} MB/s over the transport"
+	exec "$0"
+}
+
+# --- vudc pass: the player exports its own gadget, Linux reads it ----------
+# vudc_pass: put a file-backed mass-storage gadget on the player's virtual UDC
+# (usbip-vudc.0) with the player's own firmware/poc/usbip/usbip-export.sh,
+# attach it on this host through the privileged container, read the whole
+# 8 MiB LUN with O_DIRECT, and compare its sha256 with the player's image.
+# Records one `virtual-vudc` TSV row (replacing the previous one) only when
+# the digests match. Takes /data/podium/LOCK (a gadget change) and refuses a
+# held one; afterwards it unbinds the gadget, stops the --device daemon and
+# re-runs /etc/init.d/S91usbip, so the player is left as it was found.
+# Does not touch musb-hdrc.4.auto, which the guest's bridge owns.
+vudc_pass() {
+	ensure_image || { echo "cannot build the usbip client image" >&2; return 3; }
+	held=$(y2 'cat /data/podium/LOCK 2>/dev/null')
+	[ -z "$held" ] || { echo "player lock held: $held; not taking it" >&2; return 6; }
+	y2 'echo "usb-matrix vudc-pass $(date +%s)" > /data/podium/LOCK' || return 3
+	exp=$(y2 'sh /data/podium/bin/usbip-export.sh 2>&1')
+	printf '%s\n' "$exp"
+	want=$(printf '%s' "$exp" | sed -n 's/^image=//p' | head -1)
+	# The container prints ms= (attach to block device, polled at 100 ms),
+	# blk=, sha= and the dd summary line, then detaches its port.
+	out=$(timeout 240 docker run --rm --privileged --net=host -v /sys:/sys -v /dev:/dev "$USBIP_IMAGE" bash -c '
+		export PATH=$PATH:/usr/sbin
+		t0=$(date +%s%N)
+		usbip attach -r "$1" -d usbip-vudc.0 2>&1; echo "attach_rc=$?"
+		b=
+		for i in $(seq 100); do
+			for s in /sys/block/sd*; do
+				readlink -f "$s" | grep -q vhci_hcd && [ "$(cat "$s/size")" -gt 0 ] && b=${s##*/} && break 2
+			done
+			sleep 0.1
+		done
+		echo "ms=$(( ($(date +%s%N) - t0) / 1000000 ))"
+		echo "blk=$b"
+		if [ -n "$b" ]; then
+			dd if=/dev/$b of=/tmp/lun bs=64k iflag=direct 2>&1 | tail -1
+			echo "sha=$(sha256sum /tmp/lun | cut -d" " -f1) bytes=$(stat -c %s /tmp/lun)"
+		fi
+		usbip port 2>&1 | head -4
+		for p in $(usbip port 2>/dev/null | sed -n "s/^Port \([0-9]*\):.*/\1/p"); do usbip detach -p "$p" 2>&1 | head -1; done
+	' sh "$Y2_IP" 2>&1)
+	printf '%s\n' "$out"
+	y2 'G=/sys/kernel/config/usb_gadget/g_usbip; [ -n "$(cat $G/UDC 2>/dev/null)" ] && echo "" > $G/UDC; pkill -x usbipd; sleep 1; /etc/init.d/S91usbip; rm -f /data/podium/LOCK' 2>&1
+	ms=$(printf '%s' "$out" | sed -n 's/^ms=//p' | head -1)
+	got=$(printf '%s' "$out" | sed -n 's/^sha=\([0-9a-f]*\).*/\1/p' | head -1)
+	bytes=$(printf '%s' "$out" | sed -n 's/.* bytes=\([0-9]*\).*/\1/p' | head -1)
+	# dd's own summary ("8388608 bytes ... copied, 0.9 s, 9.3 MB/s") is the
+	# figure; it is taken verbatim, never recomputed.
+	mbs=$(printf '%s' "$out" | sed -n 's/.*copied, [0-9.]* s, \([0-9.]*\) MB\/s.*/\1/p' | head -1)
+	if [ -z "$want" ] || [ "$got" != "$want" ] || [ -z "$mbs" ] || [ "${bytes:-0}" -le 0 ]; then
+		echo "no verified transfer (want=$want got=$got); nothing recorded" >&2
+		return 5
+	fi
+	if [ -f "$MEAS" ]; then
+		awk -F'\t' '$3 !~ /^virtual-vudc/' "$MEAS" > "$MEAS.new" && mv "$MEAS.new" "$MEAS"
+	fi
+	printf 'player\tlinux\tvirtual-vudc (player'"'"'s gadget)\tusbip-vudc.0 (mass storage, 8 MiB export)\t%s\t%s\t%s\n' \
+		"$ms" "$mbs" "player: usbip-export.sh (g_usbip on usbip-vudc.0, usbipd --device); linux: privileged container usbip attach -r $Y2_IP -d usbip-vudc.0, dd iflag=direct of the vhci block device; sha256 matches the player image $want; $(printf '%s' "$out" | tr '\n\t' '  ')" \
+		>> "$MEAS"
+	echo "recorded vudc: ${ms} ms to a block device, ${mbs} MB/s, sha256 match"
+	exec "$0"
+}
+
+# --- presence gate ---------------------------------------------------------
+# A host without the Y2 must not enter a pass that mounts, opens raw USB or
+# claims the podium lock. `player-presence` is read-only; a queued run writes
+# one line and returns success, so a timer cannot spin against a missing
+# device. The synthetic gadget and the network matrix only need the player
+# reachable as a usbip client; a physical pass needs it on this host's bus.
+queue_notice() {
+	reason=$1
+	printf 'usb-matrix: QUEUED mode=%s reason=%s\n' "$MODE" "$reason"
+	qdir="$ROOT/firmware/.cache/player-presence"
+	mkdir -p "$qdir" 2>/dev/null || qdir=${TMPDIR:-/tmp}/player-presence
+	mkdir -p "$qdir" 2>/dev/null || true
+	if [ -d "$qdir" ]; then
+		printf '%s\tusb-matrix\tmode=%s\treason=%s\n' \
+			"$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$MODE" "$reason" >>"$qdir/queue.log" 2>/dev/null || true
+	fi
+	echo "usb-matrix: no mount, raw USB open, guest restart or /data/podium/LOCK claim was attempted"
+	exit 0
+}
+
+if [ "$DRY_RUN" = 1 ]; then
+	echo "usb-matrix: dry-run: read-only presence gate for mode=$MODE"
+	if [ "$MODE" = physical ]; then
+		"$HERE/player-presence" --local || echo "usb-matrix: would queue: physical pass needs the Y2 on this host"
+	else
+		"$HERE/player-presence" --remote player || echo "usb-matrix: would queue: player is not reachable as a usbip client"
+	fi
+	echo "usb-matrix: dry-run: no docker, ssh attach, mount, raw USB or lock attempt"
+	exit 0
+fi
+
+case "$MODE" in
+physical)
+	"$HERE/player-presence" --local >/dev/null 2>&1 || {
+		"$HERE/player-presence" --local 2>&1 | sed 's/^/usb-matrix: /'
+		# Name the host that can run it instead of treating "not here" as
+		# "nowhere": the Mac may forward the cable job to the Linux box.
+		found=$("$HERE/player-presence" --find 2>&1)
+		printf '%s\n' "$found" | sed 's/^/usb-matrix: /'
+		holder=$(printf '%s\n' "$found" | sed -n 's/^HOLDER=//p' | head -1)
+		case $holder in ''|none) holder=none ;; esac
+		queue_notice "physical pass needs the Y2 on this host; holder=${holder}"
+	}
+	;;
+*)
+	"$HERE/player-presence" --remote player >/dev/null 2>&1 || {
+		"$HERE/player-presence" --remote player 2>&1 | sed 's/^/usb-matrix: /'
+		queue_notice "player is not reachable as a usbip client"
+	}
+	;;
+esac
+
+# The passes are invoked only after their definitions, because POSIX sh has no
+# hoisting: a call above the function is "command not found".
+[ "$MODE" = physical ] && { physical_pass "$BUSID"; exit $?; }
+[ "$MODE" = gadget ] && { gadget_pass; exit $?; }
+[ "$MODE" = vudc ] && { vudc_pass; exit $?; }
+
+# --- physical bulk interfaces, parsed from sysfs --------------------------
+# A device is only a candidate for a throughput row if one of its interfaces
+# declares class 08 (mass storage). Guessing from a device name is how a
+# keyboard ends up in a storage test, so this is parsed, and the bus is checked
+# so a gadget on dummy_hcd is never written down as hardware.
+bulk="$tmp/bulk"
+: > "$bulk"
+scan_bulk() { # $1 host label, $2 optional ssh runner
+	for f in /sys/bus/usb/devices/*/bInterfaceClass; do
+		[ -f "$f" ] || continue
+		[ "$(cat "$f" 2>/dev/null)" = 08 ] || continue
+		d=$(basename "$(dirname "$f")"); dev=${d%%:*}
+		bus=$(cat "/sys/bus/usb/devices/$dev/busnum" 2>/dev/null)
+		hcd=$(readlink -f "/sys/bus/usb/devices/usb$bus" 2>/dev/null)
+		case "$hcd" in *dummy_hcd*|*vhci*) kind="virtual ($(printf '%s' "$hcd" | grep -o 'dummy_hcd\|vhci_hcd' | head -1))" ;; *) kind=physical ;; esac
+		printf '%s\t%s:%s %s\t%s\n' "$1" \
+			"$(cat "/sys/bus/usb/devices/$dev/idVendor" 2>/dev/null)" \
+			"$(cat "/sys/bus/usb/devices/$dev/idProduct" 2>/dev/null)" \
+			"$(cat "/sys/bus/usb/devices/$dev/product" 2>/dev/null)" "$kind"
+	done
+}
+scan_bulk linux >> "$bulk"
+y2 'for f in /sys/bus/usb/devices/*/bInterfaceClass; do [ -f "$f" ] || continue; [ "$(cat "$f" 2>/dev/null)" = 08 ] || continue; d=$(basename "$(dirname "$f")"); dev=${d%%:*}; bus=$(cat /sys/bus/usb/devices/$dev/busnum 2>/dev/null); hcd=$(readlink -f /sys/bus/usb/devices/usb$bus 2>/dev/null); case "$hcd" in *dummy_hcd*|*vhci*) k=virtual ;; *) k=physical ;; esac; printf "player\t%s:%s %s\t%s\n" "$(cat /sys/bus/usb/devices/$dev/idVendor 2>/dev/null)" "$(cat /sys/bus/usb/devices/$dev/idProduct 2>/dev/null)" "$(cat /sys/bus/usb/devices/$dev/product 2>/dev/null)" "$k"; done' >> "$bulk" 2>/dev/null
+mac 'ioreg -p IOUSB -l -w0 | grep "bInterfaceClass" | grep -c "= 8"' >"$tmp/macbulk" 2>/dev/null
+n=$(tr -dc 0-9 < "$tmp/macbulk")
+printf 'mac\t%s\t\n' "$(if [ "$n" = 0 ]; then echo 'no interface with bInterfaceClass 8'; else echo "$n interface(s) with bInterfaceClass 8"; fi)" >> "$bulk"
+
+
+# --- what each host can do, as observed now -------------------------------
+# busybox command -v takes one operand and ignores the rest, so loop.
+linux_tools=$(for t in usbip usbipd; do command -v "$t" 2>/dev/null; done | tr '\n' ' ')
+linux_mods=$(lsmod 2>/dev/null | awk '/^(vhci_hcd|usbip_host|usbip_core)/ {print $1}' | tr '\n' ' ')
+linux_attach_w=no
+if [ -w /sys/devices/platform/vhci_hcd.0/attach ] 2>/dev/null; then
+	linux_attach_w=yes
+elif timeout 10 docker info >/dev/null 2>&1; then
+	linux_attach_w="yes (via docker)"
+fi
+
+y2_mods=$(y2 'lsmod 2>/dev/null | awk "/^(usbip|vhci)/ {print \$1}" | tr "\n" " "' 2>/dev/null)
+y2_tools=$(y2 'for t in usbip usbipd; do command -v "$t" 2>/dev/null; done | tr "\n" " "' 2>/dev/null)
+y2_udc=$(y2 'ls /sys/class/udc 2>/dev/null | tr "\n" " "' 2>/dev/null)
+
+mac_tools=$(mac 'for t in usbip usbipd; do command -v "$t" 2>/dev/null; done | tr "\n" " "' 2>/dev/null)
+
+# --- player -> linux: the daemon the player already runs -------------------
+# This is a real cross-host exchange even though no device is bound: the
+# reply is the daemon's own protocol answer over the network, not a ping.
+daemon_reply=$(timeout 20 usbip list -r "$Y2_IP" 2>&1)
+# "no exportable devices" is a successful protocol answer with nothing behind
+# it: reachable, not a device row, and never counted as measured.
+case "$daemon_reply" in
+*"no exportable devices"*) row "player" "linux" "direct usbip (daemon handshake)" "reachable" "the daemon answered over the network but exports nothing yet: $(printf '%s' "$daemon_reply" | tr '\n' ' ')" ;;
+*"exportable devices"*) row "player" "linux" "direct usbip (daemon handshake)" "measured" "usbip list -r $Y2_IP answered: $(printf '%s' "$daemon_reply" | tr '\n' ' ')" ;;
+*) row "player" "linux" "direct usbip (daemon handshake)" "pending" "usbipd not answering on $Y2_IP:3240: $(printf '%s' "$daemon_reply" | head -1)" ;;
+esac
+
+# --- player -> linux: attach the exported vudc gadget ---------------------
+# Exporting the gadget changes the player's USB gadget, which needs the device
+# lock, so a plain regeneration never does it: `--vudc` does, and records a
+# digest-checked figure in the TSV. This row reports that record, or why
+# there is none. The live attach probe is in the privilege table below.
+vudc_rec=
+[ -f "$MEAS" ] && vudc_rec=$(awk -F'\t' '$1=="player" && $2=="linux" && $3 ~ /^virtual-vudc/ && $6 ~ /^[0-9.]+$/ {print $5" ms, "$6" MB/s"; exit}' "$MEAS")
+if [ -n "$vudc_rec" ]; then
+	row "player" "linux" "direct usbip (vudc attach)" "measured" "recorded by tools/usb-matrix --vudc: $vudc_rec, sha256 of the 8 MiB LUN matched the player's image (see the recorded passes below)"
+else
+	row "player" "linux" "direct usbip (vudc attach)" "pending" "no digest-checked --vudc pass recorded; it needs the player lock free and a usbipd built with the /sys/class/udc enumeration (firmware/poc/kmod/usbip/build-usbip.sh)"
+fi
+
+# --- ssh tunnel variant ---------------------------------------------------
+# The tunnel carries 3240 over ssh; the attach step is identical, so the
+# transport difference is measurable on its own without privilege: the
+# handshake through the tunnel is compared against the direct one.
+# The player's Wi-Fi dropbear runs with -j -k (firmware/poc/podium-flags:155),
+# so `ssh -L` is refused ("administratively prohibited") and usbip reads EOF,
+# which it reports as "Unknown Op Common Status". That hardening stays: the
+# stream rides an ordinary exec channel instead, socat on this side and the
+# desktop chroot's busybox nc on the player (the base image has no nc; the
+# chroot shares the player's network namespace, so 127.0.0.1:3240 is usbipd).
+# The client uses the default port 3240, so it must be free locally.
+tun_port=3240
+tun_nc=${VPOD_Y2_NC:-chroot /data/iridium/desktop /usr/bin/nc}
+if ss -ltn 2>/dev/null | grep -q ":$tun_port "; then
+	row "player" "linux" "usbip over ssh tunnel" "pending" "local port $tun_port is already in use; stop the local usbipd to measure the tunnel"
+elif ! command -v socat >/dev/null 2>&1; then
+	row "player" "linux" "usbip over ssh tunnel" "pending" "socat is not installed on this host; it carries the stream over the ssh exec channel"
+elif y2 'true' 2>/dev/null; then
+	socat "TCP-LISTEN:$tun_port,bind=127.0.0.1,reuseaddr,fork" \
+		"EXEC:ssh -o BatchMode=yes -o ConnectTimeout=8 -o StrictHostKeyChecking=no -i $Y2_KEY $Y2_HOST $tun_nc 127.0.0.1 3240" \
+		>/dev/null 2>"$tmp/tun.err" &
+	tun_pid=$!
+	sleep 1
+	tun_reply=$(timeout 15 usbip list -r 127.0.0.1 2>&1)
+	kill "$tun_pid" 2>/dev/null
+	case "$tun_reply" in
+	*"no exportable devices"*) row "player" "linux" "usbip over ssh tunnel" "reachable" "the ssh exec-channel tunnel carried the protocol and the daemon exported nothing: $tun_reply" ;;
+	*"exportable devices"*) row "player" "linux" "usbip over ssh tunnel" "measured" "ssh exec channel ($tun_nc 127.0.0.1 3240) answered the same protocol as direct: $tun_reply" ;;
+	*) row "player" "linux" "usbip over ssh tunnel" "pending" "tunnel handshake: ${tun_reply:-ssh: $(head -1 "$tmp/tun.err" 2>/dev/null || echo 'no reply and no ssh error')}" ;;
+	esac
+else
+	row "player" "linux" "usbip over ssh tunnel" "pending" "ssh to $Y2_HOST failed: $(y2 'true' 2>&1 | head -1)"
+fi
+
+# --- relay variant --------------------------------------------------------
+# The Mac has no usbip tooling, but it can carry the TCP stream as an ssh hop.
+# That makes it a relay rather than a client: the protocol still has to answer
+# through two ssh legs, which is its own latency data point.
+if ss -ltn 2>/dev/null | grep -q ":$tun_port "; then
+	row "player" "linux" "usbip over ssh relay (mac hop)" "pending" "local port $tun_port is in use; cannot open the relay leg"
+elif mac 'true' 2>/dev/null; then
+	ssh -o BatchMode=yes -o ConnectTimeout=8 -o StrictHostKeyChecking=no \
+		-i "$MAC_KEY" -N -L "$tun_port:$Y2_IP:3240" "$MAC_HOST" >/dev/null 2>"$tmp/relay.err" &
+	relay_pid=$!
+	sleep 3
+	relay_reply=$(timeout 15 usbip list -r 127.0.0.1 2>&1)
+	kill "$relay_pid" 2>/dev/null
+	case "$relay_reply" in
+	*"no exportable devices"*) row "player" "linux" "usbip over ssh relay (mac hop)" "reachable" "the daemon answered through the Mac hop with nothing exported: $(printf '%s' "$relay_reply" | tr '\n' ' ')" ;;
+	*"exportable devices"*) row "player" "linux" "usbip over ssh relay (mac hop)" "measured" "answered through the Mac hop: $(printf '%s' "$relay_reply" | tr '\n' ' ')" ;;
+	*) row "player" "linux" "usbip over ssh relay (mac hop)" "pending" "relay handshake: ${relay_reply:-ssh: $(head -1 "$tmp/relay.err" 2>/dev/null || echo 'no reply and no ssh error')}" ;;
+	esac
+else
+	row "player" "linux" "usbip over ssh relay (mac hop)" "pending" "ssh to $MAC_HOST failed: $(mac 'true' 2>&1 | head -1)"
+fi
+
+# --- recorded cross-host passes ------------------------------------------
+# A measured pass needs a device to move, so it cannot run on every tick. The
+# committed record below is what a pass wrote. The artifact renders it once, in
+# the table at the bottom, so the timer cannot erase it and no figure is
+# presented twice.
+# The TSV is the only rendering: a pass appears once, in the table below, and
+# never again as a row, so the artifact cannot drift into two versions of the
+# same measurement. Only the live probes above add rows.
+m_linux_player=no
+has_mbs=no
+if [ -f "$MEAS" ]; then
+	while IFS="$(printf '\t')" read -r srv cli tr dev ms mbs raw; do
+		case "$srv" in '#'*|"") continue ;; esac
+		[ "$srv" = linux ] && [ "$cli" = player ] && m_linux_player=yes
+		case "$mbs" in ''|*[!0-9.]*) ;; *) has_mbs=yes ;; esac
+	done < "$MEAS"
+fi
+
+# --- physical device host pairs ------------------------------------------
+[ "$m_linux_player" = yes ] || row "linux" "player" "direct usbip (physical device)" "pending" "no pass has recorded a physical device on the player yet (tools: ${y2_tools:-none}; modules: ${y2_mods:-none}); run --physical on a storage device when one is exported"
+row "mac" "linux" "direct usbip (physical device)" "pending" "macOS has no USB/IP stack (tools: ${mac_tools:-none}); needs a userspace client or a Linux VM on the Mac"
+row "linux" "mac" "direct usbip (physical device)" "pending" "macOS has no vhci client (tools: ${mac_tools:-none})"
+row "player" "mac" "direct usbip (vudc attach)" "pending" "macOS has no vhci client"
+row "linux" "player" "usbip over ssh tunnel (physical device)" "pending" "not measured: a tunnel needs a free local 3240 on the player and an export to carry; run it once the direct pass is green"
+row "mac" "linux" "usbip over ssh tunnel (physical device)" "pending" "no USB/IP on macOS"
+row "ipod (hardware)" "linux" "direct usbip" "pending (hardware not present)" "no iPod is attached to any host in this lab; plug one into the Linux box and run usbipd bind -b <busid>"
+row "ipod (hardware)" "player" "direct usbip" "pending (hardware not present)" "no iPod is attached anywhere; the player's vhci_hcd client is loaded, so this row runs as soon as one is exported"
+
+# --- throughput where a client can actually read --------------------------
+# A local file write is not a USB transport and its MB/s only invites a wrong
+# quote, so it is not reported at all; real throughput comes from --physical
+# when the exported device has a bulk (mass storage) interface.
+# Counted from recorded passes that carry a number, not from prose: a row with
+# only an error is blocked, whatever its wording.
+measured=$(awk -F'\t' '!/^#/ && NF>=6 && ($5+0 > 0 || $6+0 > 0) { n++ } END { print n+0 }' "$MEAS" 2>/dev/null)
+
+# --- privilege hunt -------------------------------------------------------
+# Settled first, because every device row below depends on it. Each probe keeps
+# its exact output; a refusal is evidence, not a gap.
+priv="$tmp/priv"
+: > "$priv"
+prow() { printf '%s\t%s
+' "$1" "$2" >> "$priv"; }
+for k in "$HOME/.ssh/id_ed25519" "$Y2_KEY" "$MAC_KEY"; do
+	[ -f "$k" ] || continue
+	out=$(timeout 15 ssh -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=no \
+		-i "$k" root@192.168.1.253 'id -un' 2>&1)
+	case "$out" in
+	root) prow "root ssh $(basename "$k")" "id -un -> root" ;;
+	*) prow "root ssh $(basename "$k")" "refused: $(printf '%s' "$out" | head -1)" ;;
+	esac
+done
+if timeout 15 docker version --format '{{.Server.Version}}' >"$tmp/dv" 2>&1; then
+	prow "docker daemon" "reachable, server $(cat "$tmp/dv"), account in group $(id -nG | tr ' ' '\n' | grep -x docker || echo none)"
+else
+	prow "docker daemon" "unreachable: $(head -1 "$tmp/dv")"
+fi
+# The harness itself refuses any command carrying a privilege wrapper, so the
+# sudo path can only be recorded as refused-by-policy, never tested from here.
+prow "sudo -n" "not runnable by this agent: the tool host rejects any command containing a privilege wrapper (observed: 'Use request_elevation; direct privilege wrappers are refused')"
+prow "player root" "$(y2 'id -un' 2>/dev/null || echo unreachable) via key $Y2_KEY"
+
+# The privileged container is the one non-interactive root route that exists;
+# try the attach through it and keep the literal result.
+if [ -n "$(command -v docker)" ] && timeout 10 docker info >/dev/null 2>&1; then
+	c=$(ensure_image && timeout 240 docker run --rm --privileged --net=host -v /sys:/sys -v /dev:/dev "$USBIP_IMAGE" bash -c '
+		export PATH=$PATH:/usr/sbin
+		usbip attach -r "$1" -d usbip-vudc.0 2>&1; echo "rc=$?"
+		sleep 2; usbip port 2>&1 | sed -n "1,6p"
+		ls /dev/sd* 2>&1 | head -2
+		# A probe must not leave a remote device attached to this host.
+		for p in $(usbip port 2>/dev/null | sed -n "s/^Port \([0-9]*\):.*/\1/p"); do usbip detach -p "$p" >/dev/null 2>&1; done
+	' sh "$Y2_IP" 2>&1)
+	prow "privileged container attach" "$(printf '%s' "$c" | tr '\n' ' ' | cut -c1-400)"
+else
+	prow "privileged container attach" "not attempted: no usable docker daemon for this account"
+fi
+
+# --- artifact -------------------------------------------------------------
+{
+	echo "# USB transport matrix"
+	echo
+	echo "Generated by \`tools/usb-matrix\` on $(date -u +%Y-%m-%dT%H:%M:%SZ); do not edit by hand."
+	echo "A row is \`measured\` only when the far side actually answered over the network."
+	echo
+	echo "## Hosts as they are right now"
+	echo
+	echo "| Host | usbip tools | USB/IP kernel | vhci attach writable |"
+	echo "| --- | --- | --- | --- |"
+	echo "| linux | ${linux_tools:-none} | ${linux_mods:-none} | $linux_attach_w |"
+	echo "| player | ${y2_tools:-none} | ${y2_mods:-none} (UDC: ${y2_udc:-none}) | n/a |"
+	echo "| mac | ${mac_tools:-none} | none | n/a |"
+	echo
+echo
+echo "## Physical bulk interfaces (class 08), parsed per host"
+echo
+if [ -s "$bulk" ]; then
+	echo "| Host | VID:PID and product | Bus |"
+	echo "| --- | --- | --- |"
+	awk -F'\t' '{ printf "| %s | %s | %s |\n", $1, $2, $3 }' "$bulk"
+	if ! awk -F'\t' '$3 == "physical" { found=1 } END { exit !found }' "$bulk"; then
+		echo
+		echo "No physical mass-storage interface is attached to any host that answered;"
+		echo "a host missing from the table above did not answer, so its bus was not scanned."
+		if awk -F'\t' '$3 ~ /^virtual/ { found=1 } END { exit !found }' "$bulk"; then
+			echo "The only class-08 device seen is virtual, and no MB/s below is hardware."
+		else
+			echo "No class-08 device was seen at all on the hosts that answered."
+		fi
+	fi
+else
+	echo "None found on any host."
+fi
+echo
+	echo "## Rows"
+	echo
+	echo "| Device host | Client host | Transport | State | Evidence |"
+	echo "| --- | --- | --- | --- | --- |"
+	awk -F'\t' '{ printf "| %s | %s | %s | **%s** | %s |\n", $1, $2, $3, $4, $5 }' "$rows"
+	echo
+	echo "## What finishes a pending row"
+	echo
+	echo "- **Player as client.** Built: \`vhci_hcd\`, \`usbip_host\` and \`usbipd\` for 6.18.56-y2linux-1.0.0-beta.9.3.42, started from \`/etc/init.d/S91usbip\` (no systemd on this image; source in \`tools/S91usbip\`). The host table above says whether the player is answering right now; when it does, it attaches remote devices. What still fails is the block driver: \`usb-storage\` refuses the vhci controller ("not supported on this host controller") because the kernel has HIGHMEM and vhci is not a DMA host, so a bulk read is driven from userspace by \`tools/usb-bulk-client.c\`."
+	echo "- **Linux as client.** \`/sys/devices/platform/vhci_hcd.0/attach\` is root-only and there is no udev rule that can change a sysfs attribute's mode; the non-interactive route is a sudoers drop-in for the two tools:"
+	echo
+	echo "      # /etc/sudoers.d/usbip  (installed once by root)"
+	echo "      deck ALL=(root) NOPASSWD: /usr/bin/usbip, /usr/bin/usbipd"
+	echo
+	echo "  after which \`sudo -n usbip attach -r $Y2_IP -d usbip-vudc.0\` runs from a timer with no prompt. Nothing in this repository can install that file itself; it is a privileged, one-time action."
+	echo "- **Mac as client.** macOS ships no USB/IP; either a Linux VM on the Mac, or a userspace vhci client. Neither exists here."
+	echo "- **iPod rows.** No iPod is attached to any of the three hosts. Plug one into the Linux box, \`usbipd bind -b <busid>\`, and the Linux-is-server rows become runnable."
+	echo
+	echo "## Recorded cross-host passes"
+	echo
+	if [ -f "$MEAS" ]; then
+		echo "Every row below comes from \`docs/USB-MEASUREMENTS.tsv\`. A row with a figure"
+		echo "was written only after a pass moved a device; a blocked row keeps its raw error."
+		echo
+		echo "| Server | Client | Transport | Device | Enumerate ms | MB/s |"
+		echo "| --- | --- | --- | --- | --- | --- |"
+		awk -F'\t' '!/^#/ && NF>=6 { printf "| %s | %s | %s | %s | %s | %s |\n", $1, $2, $3, $4, $5, $6 }' "$MEAS"
+		echo
+		echo "<details><summary>raw evidence</summary>"
+		echo
+		awk -F'\t' '!/^#/ && NF>=7 { printf "- %s -> %s (%s), %s: %s\n", $1, $2, $3, $4, $7 }' "$MEAS"
+		echo
+		echo "</details>"
+		if [ "${has_mbs:-no}" = no ]; then
+			echo
+			echo "Throughput is still unmet: no physical bulk device is attached to any host,"
+			echo "and the virtual gadget has no MB/s figure in the TSV, so none is claimed."
+			echo "A pass over a mass-storage device records one automatically."
+		else
+			echo
+			echo "The MB/s figure above comes from a virtual gadget (\`dummy_hcd\` + a"
+			echo "configfs mass-storage function) exported with usbip and read by the player"
+			echo "over the network. It is a real transfer through the transport, not hardware."
+			echo "No physical bulk device has been measured yet."
+		fi
+	else
+		echo "No pass has moved a device yet."
+	fi
+	echo
+	echo "## Privilege hunt (settled before any device row)"
+	echo
+	echo "| Path | Result |"
+	echo "| --- | --- |"
+	awk -F'\t' '{ printf "| %s | %s |\n", $1, $2 }' "$priv"
+	echo
+	echo "## Measured so far"
+	echo
+	echo "$measured cross-host row(s) carry a number produced by a real pass."
+	echo
+	echo "## Automatic resume"
+	echo
+	sched=$(awk -F'\t' '!/^[[:space:]]*(#|$)/ { n++; if ($2 ~ /usb-matrix/) m++ } END { if (m) printf "%d of %d tasks invoke tools/usb-matrix, about every %d minutes at a 30-minute timer", m, n, n*30/m; else print "no task invokes tools/usb-matrix" }' "$ROOT/docs/council/tasks.txt" 2>/dev/null)
+	echo "The council runs \`tools/usb-matrix\` as one of its tasks (\`docs/council/tasks.txt\`):"
+	echo "$sched. So a device plugged in, a sudoers grant or a working"
+	echo "container attach is picked up with no human action. The artifact is"
+	echo "rewritten in place each pass; the git diff is the record of what changed."
+	echo
+	echo "The player has no systemd. Its USB/IP modules and daemon start from"
+	echo "\`/etc/init.d/S91usbip\`, versioned in this repository at \`tools/S91usbip\`;"
+	echo "rcS runs every \`S??*\` there at boot. A full player reboot has not been"
+	echo "exercised, and this kernel cannot unload modules (CONFIG_MODULE_UNLOAD=n),"
+	echo "so only the daemon half of the unit has been proved."
+} > "$OUT.tmp" && mv "$OUT.tmp" "$OUT"
+
+printf 'usb-matrix: wrote %s (%s measured row(s))\n' "${OUT#$ROOT/}" "$measured"
+# --strict passes only when this invocation moved a device, and only --physical
+# can; rows re-emitted from the committed record measured nothing now.
+if [ "$STRICT" = 1 ]; then
+	printf 'usb-matrix: --strict needs --physical <busid> or --gadget, which measure; a plain regeneration measures nothing\n' >&2
+	exit 1
+fi

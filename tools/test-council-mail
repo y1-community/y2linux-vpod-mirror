@@ -1,0 +1,173 @@
+#!/bin/sh
+# test-council-mail: check the two paths that connect the council and the
+# mailbox. It runs in a throwaway tree, so it never spends agent quota, touches
+# the real comms/ or talks to a real machine.
+#
+#   1. A tick with no agent CLI is a failed session: the peer note it peeked
+#      stays unseen, so the next tick retries it.
+#   2. A tick that runs an agent marks the note seen, once.
+#   3. Peer wake goes through tools/peers: the ssh call carries the peer's host,
+#      its key and IdentitiesOnly (the old council called ssh with host and key
+#      written twice in different files, and once failed because the peer table
+#      was not sourced at all).
+#   4. A newer peer note does not hide the question the last tick left open.
+#   5. An agent that fails leaves the note unseen for the next tick.
+#   6. A note is recorded once even when a later tick sees it again.
+#   7. A woken tick (VPOD_COUNCIL_PEER=1) does not wake another peer, and the
+#      wake command itself carries the flag so the chain stops after one hop.
+set -u
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+T=$(mktemp -d)
+trap 'rm -rf "$T"' EXIT
+fail() { echo "test-council-mail: FAIL: $1" >&2; exit 1; }
+
+mkdir -p "$T/tools" "$T/docs/council" "$T/comms" "$T/bin" "$T/home"
+cp "$HERE/council" "$HERE/mailbox" "$HERE/peers" "$T/tools/"
+cp "$HERE/../docs/council/tasks.txt" "$T/docs/council/"
+chmod +x "$T/tools/"*
+note=20261205T060000Z-note-mac-to-linux-111.md
+printf '# mac -> linux\n\nhello from the Mac\n' >"$T/comms/$note"
+
+# A fake ssh records its argv so the test can prove what the peer wake asked
+# for, and never opens a socket.
+cat >"$T/bin/ssh" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$@" >"$SSH_ARGS"
+exit 0
+EOF
+chmod +x "$T/bin/ssh"
+
+run() { # extra PATH dir
+	HOME=$T/home PATH="$1:/usr/bin:/bin" SSH_ARGS=$T/ssh.args CLAUDE_ARGS="${CLAUDE_ARGS:-}" \
+		VPOD_COUNCIL_MACHINE=linux VPOD_COUNCIL_PEER="${VPOD_COUNCIL_PEER:-}" \
+		sh "$T/tools/council" tick >"$T/out" 2>"$T/err"
+}
+
+seen_file=$T/firmware/.cache/mailbox/seen
+
+# 1. no agent CLI: rc 1, note not recorded, peer wake still attempted.
+rm -rf "$T/firmware" "$T/ssh.args"
+run "$T/bin"
+rc=$?
+[ "$rc" -eq 1 ] || fail "no-agent tick returned $rc, expected 1"
+[ -s "$seen_file" ] && fail "no-agent tick recorded a note as seen"
+[ -f "$T/ssh.args" ] || fail "no-agent tick did not attempt the peer wake"
+# The peer address lives in tools/peers, which the copied council sources.
+# Comparing with that table keeps the test honest when a DHCP lease changes.
+. "$T/tools/peers"
+expected_mac=$(peer_host mac) || fail "tools/peers has no Mac host"
+grep -qx "$expected_mac" "$T/ssh.args" || fail "peer wake did not use the Mac host ($expected_mac)"
+grep -q "IdentitiesOnly=yes" "$T/ssh.args" || fail "peer wake omitted IdentitiesOnly"
+grep -q "mac_ed25519" "$T/ssh.args" || fail "peer wake did not use the Mac key"
+grep -q "VPOD_COUNCIL_PEER=1" "$T/ssh.args" || fail "peer wake omitted the no-ping-pong flag"
+
+# 2. an agent that succeeds but does not reply must NOT mark the note seen.
+rm -f "$T/firmware/.cache/council/backoff" "$T/firmware/.cache/council/counter"
+cat >"$T/bin/claude" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$@" >"$CLAUDE_ARGS"
+echo "agent ok"
+exit 0
+EOF
+chmod +x "$T/bin/claude"
+CLAUDE_ARGS=$T/claude.args run "$T/bin"
+grep -qx "$note" "$seen_file" 2>/dev/null && fail "an unanswered note was marked seen"
+grep -q -- "--permission-mode" "$T/claude.args" || fail "unattended agent has no permission mode (mailbox would be held for approval)"
+grep -q "auto" "$T/claude.args" || fail "unattended agent does not use the auto permission mode"
+# 2b. a reply that names the note lets the tick mark it, exactly once.
+printf '# linux -> mac (reply)\n\nIn reply to: %s\n\nfigures\n' "$note" \
+	>"$T/comms/20261205T060050Z-reply-linux-to-mac-444.md"
+rm -f "$T/firmware/.cache/council/backoff" "$T/firmware/.cache/council/counter"
+run "$T/bin"
+rc=$?
+[ "$rc" -eq 0 ] || fail "answered tick returned $rc, expected 0"
+grep -qx "$note" "$seen_file" 2>/dev/null || fail "answered tick did not mark the note seen"
+
+# 3. the note is not offered again once seen, and it is recorded exactly once.
+run "$T/bin"
+grep -q "hello from the Mac" "$T/out" && fail "a seen note was offered again"
+[ "$(grep -cxF "$note" "$seen_file")" -eq 1 ] || fail "the note is not recorded exactly once"
+
+# 3b. a failed agent (not just a missing one) also leaves a new note unseen.
+failed=20261205T060100Z-note-mac-to-linux-333.md
+printf '# mac -> linux\n\nfailed agent note\n' >"$T/comms/$failed"
+# An earlier reply already names this new note; a failed session must not use it
+# to mark the note seen.
+printf '# linux -> mac (reply)\n\nIn reply to: %s\n\nold figures\n' "$failed" \
+	>"$T/comms/20261205T060150Z-reply-linux-to-mac-556.md"
+rm -f "$T/firmware/.cache/council/backoff" "$T/firmware/.cache/council/counter"
+cat >"$T/bin/claude" <<'EOF'
+#!/bin/sh
+echo "agent failed"
+exit 1
+EOF
+chmod +x "$T/bin/claude"
+run "$T/bin"
+rc=$?
+[ "$rc" -ne 0 ] || fail "failed-agent tick returned success"
+grep -qxF "$failed" "$seen_file" 2>/dev/null && fail "failed-agent tick marked a note seen"
+grep -q "failed agent note" "$T/err" && fail "the failed note leaked outside the prompt"
+
+# 3c. a woken tick does not wake another peer.
+rm -f "$T/firmware/.cache/council/backoff" "$T/firmware/.cache/council/counter" "$T/ssh.args"
+cat >"$T/bin/claude" <<'EOF'
+#!/bin/sh
+echo "agent ok"
+exit 0
+EOF
+chmod +x "$T/bin/claude"
+HOME=$T/home PATH="$T/bin:/usr/bin:/bin" SSH_ARGS=$T/ssh.args \
+	VPOD_COUNCIL_MACHINE=linux VPOD_COUNCIL_PEER=1 \
+	sh "$T/tools/council" tick >"$T/out" 2>"$T/err"
+rc=$?
+[ "$rc" -eq 0 ] || fail "woken tick returned $rc"
+[ -f "$T/ssh.args" ] && fail "a woken tick woke another peer"
+
+# 3d. a lock left by a dead tick is reclaimed instead of wedging the scheduler.
+mkdir -p "$T/firmware/.cache/council/lock"
+echo 999999 >"$T/firmware/.cache/council/lock/pid"
+HOME=$T/home PATH="$T/bin:/usr/bin:/bin" VPOD_COUNCIL_MACHINE=linux VPOD_COUNCIL_DRY=1 \
+	sh "$T/tools/council" tick >"$T/dry" 2>"$T/err"
+grep -q "stale lock" "$T/firmware/.cache/council/council.log" || fail "a dead tick's lock was not reclaimed"
+[ -d "$T/firmware/.cache/council/lock" ] && fail "the reclaimed lock was left behind"
+
+# 3e. a failed delivery is queued and retried on the next run.
+mkdir -p "$T/firmware/.cache/mailbox"
+printf '%s\tmac\n' "$note" >"$T/firmware/.cache/mailbox/outbox"
+VPOD_MAILBOX_TEST=1 VPOD_MAILBOX_COMMS=$T/comms VPOD_MAILBOX_STATE=$T/firmware/.cache/mailbox \
+	sh "$T/tools/mailbox" retry >"$T/retry" 2>&1
+grep -q "redelivered $note to mac" "$T/retry" || fail "a queued note was not retried"
+[ -s "$T/firmware/.cache/mailbox/outbox" ] && fail "the outbox still holds a delivered note"
+[ -f "$T/comms/peer-mac/$note" ] || fail "the retried note did not reach the peer"
+
+# 3f. retry against a peer that still cannot be reached terminates, keeps the
+# note queued once, and does not grow the queue.
+mkdir -p "$T/failbin"
+cat >"$T/failbin/ssh" <<'EOF'
+#!/bin/sh
+echo "ssh: connect to host: No route to host" >&2
+exit 255
+EOF
+chmod +x "$T/failbin/ssh"
+printf '%s\tmac\n' "$note" >"$T/firmware/.cache/mailbox/outbox"
+start=$(date +%s)
+PATH="$T/failbin:/usr/bin:/bin" VPOD_MAILBOX_MACHINE=linux \
+	VPOD_MAILBOX_COMMS=$T/comms VPOD_MAILBOX_STATE=$T/firmware/.cache/mailbox \
+	timeout 20 sh "$T/tools/mailbox" retry >"$T/retry-fail" 2>&1
+rc=$?
+[ "$rc" -eq 0 ] || fail "retry against an unreachable peer returned $rc instead of finishing"
+[ "$(wc -l <"$T/firmware/.cache/mailbox/outbox")" -eq 1 ] || fail "retry grew or emptied the outbox while the peer stayed unreachable"
+[ -f "$T/firmware/.cache/mailbox/outbox.work" ] && fail "retry left its snapshot behind"
+
+# 4. a newer mail note must not hide the previous tick's question.
+printf '# linux: older tick\n\nQuestion: the open marker\n' >"$T/comms/20261205T050000Z-linux-older.md"
+# Keep this newer than every tick the test itself writes, whatever time it runs.
+touch -t 203012310900 "$T/comms/20261205T050000Z-linux-older.md"
+printf '# mac -> linux\n\nnewer note\n' >"$T/comms/20261205T070000Z-note-mac-to-linux-222.md"
+touch -t 203101011000 "$T/comms/20261205T070000Z-note-mac-to-linux-222.md"
+HOME=$T/home PATH="$T/bin:/usr/bin:/bin" VPOD_COUNCIL_MACHINE=linux VPOD_COUNCIL_DRY=1 \
+	sh "$T/tools/council" tick >"$T/dry" 2>&1
+grep -q "the open marker" "$T/dry" || fail "a newer peer note hid the previous question"
+
+echo "test-council-mail: ok"

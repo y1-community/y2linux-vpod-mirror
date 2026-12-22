@@ -1,0 +1,30 @@
+# One task per line: machine<TAB>task. `auto` lets the loop alternate machines.
+# Keep each task finishable in one session, with a check that can be run.
+# Comment lines and blank lines are ignored.
+#
+# The list is ordered so the layer's foundations are settled before the
+# features that depend on them; the loop rotates through it, so every machine
+# eventually touches every workstream.
+
+linux	Run the synthetic bulk pass: `tools/usb-matrix --gadget` builds the dummy_hcd mass-storage gadget, exports it with usbip, attaches it on the player and reads 8 MiB through the transport with the userspace BOT client, writing the ms and MB/s into docs/USB-MEASUREMENTS.tsv. Read docs/USB-MATRIX.md afterwards and confirm the row is labelled virtual-gadget and the Logitech 046d:c548 row is untouched. If the pass fails, keep the exact error in comms/.
+auto	Write docs/USB-TRANSPORTS.md: the matrix of cable, USB/IP and SSH-tunnelled USB between the player, this workstation and the Mac, with the command for each cell, what latency that path adds and how it is measured. Run the cells that need no root and record real numbers.
+mac	From the Mac, quantify why the player is not listed in Finder/Music: read the device agent's log for the last attach and state which query the device answered and which it did not. No guesses; quote the log lines.
+auto	Inventory the guest firmware's 2D and 3D rendering paths from its own code and name the narrowest interface where a host accelerator could take over without changing output. Evidence: file and offset for each path.
+auto	Design the memory extension: how the layer satisfies a page fault above the firmware's 64 MB ceiling, which structures must stay below it, and what breaks first. Cite the firmware's own allocator.
+auto	From the player's FM stack, list the dock-connector accessory messages a firmware expects for an FM radio, with the source of each message, and say which ones the stack can already answer.
+auto	Find every disk-maintenance routine in the guest firmware that assumes a spinning platter (park, spin-up, defrag, self-test) and state what the storage service must answer so the routine still succeeds on flash.
+auto	Port the improved scroll-wheel driver into Iridium: locate the driver in this tree and the guest input path it must feed, then land the smallest change that makes the guest see the wheel events, with the test that proves it.
+auto	Baseline click-wheel games: name the rendering path a retail game uses, measure its frame time in the layer today, and write the number down. No optimisation before the baseline exists.
+
+auto	Grow the hardware map from one perfected function: pick a function this tree implements, list every address/bit/opcode it depends on, and add rows to hardware/ipod-map.tsv with the file and literal text that prove each. Run tools/hwmap check and doc; record in comms/ which rows were already there and which you added.
+auto	Audit the hardware map for lies: find every row graded `doc` whose function is already implemented, and either upgrade its grade with the code that proves it or delete the row. Report the before/after counts in comms/.
+mac	From the Mac, verify the layer against the map: read hardware/ipod-map.tsv, pick the USB rows, and check each against a live attach of the player (descriptors, endpoints, the SCSI commands the firmware answers). Write the differences to comms/ as facts, not opinions.
+
+auto	Inventory the retail firmware's photo pipeline from its own code: the Photos menu, the Photo Database reader, the JPEG decode and the slideshow/TV-out paths, with file and offset for each. Name the narrowest interface where a host decoder could take over without changing what the panel shows.
+auto	Inventory the retail firmware's video pipeline the same way (Movies menu, MP4/H.264 decode, audio/video sync, TV out), and measure how many frames per second the ARM model decodes for one 320x240 file. Report the measured number, not an estimate.
+linux	Build the media fixtures the guest suite needs as generators, not blobs: a Photo Database with JPEGs the retail firmware lists and shows, and an iPod-compatible video with its iTunesDB entry. Verify each by booting the guest and reading the panel with tools/panel-shot.
+auto	Measure guest power and heat in four states on the player: idle at the main menu, photo viewing, video playback and audio playback. Record CPU%, hottest thermal zone and interrupt rate for each, name the largest non-idle consumer, and say which one is furthest from a real iPod.
+auto	Test sleep and wake on the guest: hold switch, screen off, resume, and audio continuing with the screen off. Record wake latency in milliseconds and whether playback survives; file the number and the failure, not a description.
+auto	Run tools/usb-matrix and act on its artifact: read docs/USB-MATRIX.md, and for every row marked pending that is not waiting on root or hardware, fix the cause and rerun. Record the before/after measured count in comms/. Do not hand-edit the artifact.
+linux	If `usbip list -l` shows a mass-storage device, run `tools/usb-matrix --physical <busid>` so the measured row and its MB/s are recorded by the runner itself; never run it against a keyboard, mouse, touchpad or hub.
+any	Read the notes addressed to this machine with `tools/mailbox inbox`, act on anything the other machines reported (a measurement, a broken path, a question), and reply with `tools/mailbox reply` naming what you checked and what you could not. Then leave the next agent one runnable step in comms/.

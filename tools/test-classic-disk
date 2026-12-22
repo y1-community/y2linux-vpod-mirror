@@ -1,0 +1,29 @@
+#!/bin/sh
+# Build a guest disk with the default path and check that the tracked .rvx set
+# landed in /Reprise/Extensions, where RepriseOS loads it at boot. Uses only the
+# build cache; skips (does not fail) when a build input is absent.
+set -e
+root=$(cd "$(dirname "$0")/.." && pwd)
+fw="$root/firmware/.cache/classic/qemu/Firmware-38.9.0.5"
+stock="$root/firmware/.cache/classic/classic-disk.img"
+src="$root/firmware/guest/classic-2.0.5/extensions"
+if [ ! -f "$fw" ] || [ ! -f "$stock" ]; then
+    echo "SKIP: classic firmware or disk cache absent (run tools/fetch-classic-firmware)"; exit 0
+fi
+out="$root/firmware/.cache/test-classic-disk.img"
+log=$(CLASSIC_DISK_JSON=1 python3 "$root/tools/make-firmware-disk.py" "$out")
+json=$(echo "$log" | head -1)
+off=$(echo "$json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["data_offset"])') ||
+    { echo "FAIL: no structured output from make-firmware-disk.py"; exit 1; }
+echo "$log" | tail -1
+# mdir prints 8.3 names in one column and the long name in the next, so ask it
+# for each tracked long name directly: a miss is a missing extension.
+n=0
+for f in "$src"/*.rvx; do
+    name=$(basename "$f")
+    mdir -i "$out@@$off" "::/Reprise/Extensions/$name" >/dev/null 2>&1 ||
+        { echo "FAIL: $name is not in /Reprise/Extensions"; exit 1; }
+    n=$((n + 1))
+done
+echo "classic disk: all $n tracked .rvx present in /Reprise/Extensions"
+rm -f "$out" /tmp/test-classic-disk.ls

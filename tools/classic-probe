@@ -1,0 +1,1071 @@
+#!/usr/bin/env python3
+"""Host controller and decoder for S5L8702 hardware telemetry (`hwprobe.rvx`).
+
+Uses `ctypes` + the host's libusb-1.0 directly so no extra Python packages
+are required. The loader looks in the usual Linux and Homebrew paths, because
+macOS stores its copy outside the dyld cache. Supports live EP0 inspection in USB Configuration 2 (Audio+HID),
+on-the-fly Config 1 <-> Config 2 switching without powering off the USB port,
+Charge-Only toggling via USB control or `mode.txt`, and decoding on-disk
+`snapshot.bin` / `trace.N.bin` captures pulled from Disk Mode.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import ctypes.util
+import hashlib
+import json
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+VID_APPLE = 0x05AC
+PID_CLASSIC = 0x1261
+
+MAGIC_INFO = 0x444F5056  # "VPOD"
+MAGIC_SNAP = 0x53505748  # "HWPS"
+MAGIC_TRAC = 0x52545748  # "HWTR"
+
+REQ_PING = 0xD0
+REQ_SET_ADDR = 0xD1
+REQ_PEEK = 0xD2
+REQ_DRAIN_RING = 0xD3
+REQ_CONTROL = 0xD4
+
+CTL_SNAPSHOT = 1
+CTL_TRACE_MASK = 2
+CTL_CLEAR_RING = 3
+CTL_CHARGE_ONLY = 4
+CTL_FLUSH_DISK = 5
+
+FLAG_NAMES = {
+    0: "CHARGE_ONLY",
+    1: "FLUSH_REQ",
+    2: "SNAP_VALID",
+}
+
+EVENT_NAMES = {
+    0: "BOOT",
+    1: "USB_SETUP",
+    2: "WHEEL",
+    3: "UI_MSG",
+    4: "DISP",
+    5: "AUDIO",
+    6: "PLAYER",
+    7: "DISKMODE",
+    8: "HOLD",
+    9: "SNAP",
+    10: "DRAW",
+}
+
+BLOCK_NAMES = {
+    0x2203FE00: "SYSINFO",
+    0x3C500000: "CLKCON",
+    0x38100000: "MIU",
+    0x38E00000: "VIC0",
+    0x38E01000: "VIC1",
+    0x38E02000: "EDGEIC",
+    0x39A00000: "EIC",
+    0x3CF00000: "GPIO",
+    0x38300000: "LCD",
+    0x38300070: "LCD_FRAME",
+    0x38900000: "DISP",
+    0x38200000: "DMAC0",
+    0x38600000: "DMAC1",
+    0x3C200000: "WHEEL",
+    0x3C700000: "TIMER",
+    0x3C600000: "I2C0",
+    0x38700000: "ATA",
+    0x3CA00000: "I2S0",
+    0x38500000: "SM1_CTL",
+    0x38500C80: "SM1_ID",
+    0x38400000: "USB_OTG_GLB",
+    0x38400800: "USB_OTG_DEV",
+    0x38400900: "USB_OTG_INEP",
+    0x38400B00: "USB_OTG_OUTEP",
+}
+
+INFO_STRUCT = struct.Struct("<IHHIIIIIIIII")
+EVENT_STRUCT = struct.Struct("<IHHIIII")
+SNAP_HDR_STRUCT = struct.Struct("<IHHIIIIIIIII")
+SNAP_BLK_STRUCT = struct.Struct("<II")
+TRAC_HDR_V1_STRUCT = struct.Struct("<IHHIII")
+TRAC_HDR_V2_STRUCT = struct.Struct("<IHHIIIII")
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_RVX = REPO_ROOT / "firmware/.cache/classic/hwprobe.rvx"
+
+
+class LibUsbError(RuntimeError):
+    pass
+
+
+class _DevDesc(ctypes.Structure):
+    _fields_ = [
+        ("bLength", ctypes.c_uint8),
+        ("bDescriptorType", ctypes.c_uint8),
+        ("bcdUSB", ctypes.c_uint16),
+        ("bDeviceClass", ctypes.c_uint8),
+        ("bDeviceSubClass", ctypes.c_uint8),
+        ("bDeviceProtocol", ctypes.c_uint8),
+        ("bMaxPacketSize0", ctypes.c_uint8),
+        ("idVendor", ctypes.c_uint16),
+        ("idProduct", ctypes.c_uint16),
+        ("bcdDevice", ctypes.c_uint16),
+        ("iManufacturer", ctypes.c_uint8),
+        ("iProduct", ctypes.c_uint8),
+        ("iSerialNumber", ctypes.c_uint8),
+        ("bNumConfigurations", ctypes.c_uint8),
+    ]
+
+
+class LibUsbClient:
+    """Minimal libusb-1.0 ctypes wrapper for control transfers & config switching."""
+
+    def __init__(self) -> None:
+        path = ctypes.util.find_library("usb-1.0")
+        if not path:
+            for candidate in ("/opt/homebrew/lib/libusb-1.0.dylib",
+                              "/usr/local/lib/libusb-1.0.dylib",
+                              "/usr/lib/libusb-1.0.so.0"):
+                if os.path.exists(candidate):
+                    path = candidate
+                    break
+        self.lib = ctypes.CDLL(path or "libusb-1.0.dylib")
+        self.ctx = ctypes.c_void_p()
+        self.dev_handle = ctypes.c_void_p()
+
+        lib = self.lib
+        lib.libusb_init.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+        lib.libusb_init.restype = ctypes.c_int
+        lib.libusb_exit.argtypes = [ctypes.c_void_p]
+        lib.libusb_get_device_list.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p)),
+        ]
+        lib.libusb_get_device_list.restype = ctypes.c_ssize_t
+        lib.libusb_free_device_list.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_int]
+        lib.libusb_get_device_descriptor.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(_DevDesc),
+        ]
+        lib.libusb_get_device_descriptor.restype = ctypes.c_int
+        lib.libusb_open.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+        lib.libusb_open.restype = ctypes.c_int
+        lib.libusb_close.argtypes = [ctypes.c_void_p]
+        lib.libusb_get_configuration.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_int),
+        ]
+        lib.libusb_get_configuration.restype = ctypes.c_int
+        lib.libusb_set_configuration.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        lib.libusb_set_configuration.restype = ctypes.c_int
+        lib.libusb_detach_kernel_driver.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        lib.libusb_detach_kernel_driver.restype = ctypes.c_int
+        lib.libusb_set_auto_detach_kernel_driver.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        lib.libusb_set_auto_detach_kernel_driver.restype = ctypes.c_int
+        lib.libusb_control_transfer.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint8,
+            ctypes.c_uint8,
+            ctypes.c_uint16,
+            ctypes.c_uint16,
+            ctypes.c_char_p,
+            ctypes.c_uint16,
+            ctypes.c_uint,
+        ]
+        lib.libusb_control_transfer.restype = ctypes.c_int
+        lib.libusb_strerror.argtypes = [ctypes.c_int]
+        lib.libusb_strerror.restype = ctypes.c_char_p
+        lib.libusb_get_bus_number.argtypes = [ctypes.c_void_p]
+        lib.libusb_get_bus_number.restype = ctypes.c_uint8
+        lib.libusb_get_device_address.argtypes = [ctypes.c_void_p]
+        lib.libusb_get_device_address.restype = ctypes.c_uint8
+        lib.libusb_get_string_descriptor_ascii.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint8,
+            ctypes.c_char_p,
+            ctypes.c_int,
+        ]
+        lib.libusb_get_string_descriptor_ascii.restype = ctypes.c_int
+
+        rc = lib.libusb_init(ctypes.byref(self.ctx))
+        if rc != 0:
+            raise LibUsbError(self._err(rc))
+
+    def _err(self, code: int) -> str:
+        s = self.lib.libusb_strerror(code)
+        return f"libusb error {code}: {s.decode(errors='replace') if s else '?'}"
+
+    def list(self, vid: int = VID_APPLE, pid: int = PID_CLASSIC) -> List[dict]:
+        """Every matching device as {bus, address, serial, product}.
+
+        A vPod and a desk iPod both report 05ac:1261 and can share a serial,
+        so bus:address is what tells them apart for a one-off command.
+        """
+        found: List[dict] = []
+        devs = ctypes.POINTER(ctypes.c_void_p)()
+        n = self.lib.libusb_get_device_list(self.ctx, ctypes.byref(devs))
+        if n < 0:
+            raise LibUsbError(self._err(int(n)))
+        try:
+            desc = _DevDesc()
+            for i in range(n):
+                d = devs[i]
+                if not d:
+                    break
+                if self.lib.libusb_get_device_descriptor(d, ctypes.byref(desc)) != 0:
+                    continue
+                if desc.idVendor != vid or desc.idProduct != pid:
+                    continue
+                handle = ctypes.c_void_p()
+                serial = product = ""
+                if self.lib.libusb_open(d, ctypes.byref(handle)) == 0:
+                    serial = self._string(handle, desc.iSerialNumber)
+                    product = self._string(handle, desc.iProduct)
+                    self.lib.libusb_close(handle)
+                found.append({
+                    "bus": self.lib.libusb_get_bus_number(d),
+                    "address": self.lib.libusb_get_device_address(d),
+                    "serial": serial,
+                    "product": product,
+                })
+        finally:
+            self.lib.libusb_free_device_list(devs, 1)
+        return found
+
+    def _string(self, handle, index: int) -> str:
+        """An ASCII string descriptor, or "" when the device has none."""
+        if not index:
+            return ""
+        buf = ctypes.create_string_buffer(256)
+        n = self.lib.libusb_get_string_descriptor_ascii(handle, index, buf, len(buf))
+        return buf.value.decode(errors="replace") if n > 0 else ""
+
+    def open(self, vid: int = VID_APPLE, pid: int = PID_CLASSIC,
+             bus: Optional[int] = None, address: Optional[int] = None) -> None:
+        """Open the first device with this vendor/product, or the one at bus:address.
+
+        `bus` and `address` select one of several identical iPods; without them
+        the first match is used, which is what every command did before two
+        players sat on the same desk.
+        """
+        devs = ctypes.POINTER(ctypes.c_void_p)()
+        n = self.lib.libusb_get_device_list(self.ctx, ctypes.byref(devs))
+        if n < 0:
+            raise LibUsbError(self._err(int(n)))
+        try:
+            target = None
+            desc = _DevDesc()
+            seen = []
+            for i in range(n):
+                d = devs[i]
+                if not d:
+                    break
+                if self.lib.libusb_get_device_descriptor(d, ctypes.byref(desc)) == 0:
+                    if desc.idVendor == vid and desc.idProduct == pid:
+                        b = self.lib.libusb_get_bus_number(d)
+                        a = self.lib.libusb_get_device_address(d)
+                        seen.append(f"{b}:{a}")
+                        if bus is None and address is None:
+                            target = d
+                            break
+                        if b == bus and a == address:
+                            target = d
+                            break
+            if target is None:
+                where = f" at bus:address {bus}:{address}" if bus is not None else ""
+                raise LibUsbError(
+                    f"device {vid:04x}:{pid:04x}{where} not found on USB"
+                    f" (present: {', '.join(seen) or 'none'})")
+            rc = self.lib.libusb_open(target, ctypes.byref(self.dev_handle))
+            if rc != 0:
+                raise LibUsbError(self._err(rc))
+        finally:
+            self.lib.libusb_free_device_list(devs, 1)
+
+    def close(self) -> None:
+        if self.dev_handle:
+            self.lib.libusb_close(self.dev_handle)
+            self.dev_handle = ctypes.c_void_p()
+        if self.ctx:
+            self.lib.libusb_exit(self.ctx)
+            self.ctx = ctypes.c_void_p()
+
+    def get_config(self) -> int:
+        cfg = ctypes.c_int()
+        rc = self.lib.libusb_get_configuration(self.dev_handle, ctypes.byref(cfg))
+        if rc != 0:
+            raise LibUsbError(self._err(rc))
+        return int(cfg.value)
+
+    def set_config(self, cfg: int) -> None:
+        for iface in range(4):
+            self.lib.libusb_detach_kernel_driver(self.dev_handle, iface)
+        rc = self.lib.libusb_set_configuration(self.dev_handle, cfg)
+        if rc != 0:
+            raise LibUsbError(self._err(rc))
+
+    def ctrl_in(self, bm_req: int, breq: int, wval: int, widx: int, length: int,
+                timeout_ms: int = 1500) -> bytes:
+        buf = ctypes.create_string_buffer(max(1, length))
+        rc = self.lib.libusb_control_transfer(
+            self.dev_handle, bm_req, breq, wval, widx, buf, length, timeout_ms
+        )
+        if rc < 0:
+            raise LibUsbError(self._err(rc))
+        return buf.raw[:rc]
+
+    def ctrl_out(self, bm_req: int, breq: int, wval: int, widx: int,
+                 timeout_ms: int = 1500) -> None:
+        rc = self.lib.libusb_control_transfer(
+            self.dev_handle, bm_req, breq, wval, widx, None, 0, timeout_ms
+        )
+        if rc < 0:
+            raise LibUsbError(self._err(rc))
+
+
+def find_ipod_mount() -> Optional[Path]:
+    """Find the mounted iPod Classic volume containing `Reprise/`."""
+    out = subprocess.check_output(
+        ["lsblk", "-J", "-o", "NAME,VENDOR,MODEL,TRAN,MOUNTPOINTS"],
+        text=True,
+    )
+    data = json.loads(out)
+
+    def walk(node: dict) -> Optional[Path]:
+        for mp in node.get("mountpoints") or []:
+            if mp and (Path(mp) / "Reprise").is_dir():
+                return Path(mp)
+        for ch in node.get("children") or []:
+            hit = walk(ch)
+            if hit:
+                return hit
+        return None
+
+    for dev in data.get("blockdevices", []):
+        hit = walk(dev)
+        if hit:
+            return hit
+    return None
+
+
+def find_ipod_blockdev() -> Optional[str]:
+    out = subprocess.check_output(
+        ["lsblk", "-J", "-o", "NAME,MODEL,TRAN"],
+        text=True,
+    )
+    for dev in json.loads(out).get("blockdevices", []):
+        if (dev.get("model") or "").strip().lower().startswith("ipod"):
+            return f"/dev/{dev['name']}"
+    return None
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def unmount_ipod_mount(mount: Path) -> bool:
+    subprocess.run(["sync"], check=True)
+    subprocess.run(["umount", str(mount)], check=False, stderr=subprocess.DEVNULL)
+    if os.path.ismount(mount):
+        # Unmount the node findmnt reports, not a guessed partition: the data
+        # volume is sda2 on a Classic, and unmounting sda1 would target the
+        # firmware partition.
+        out = subprocess.run(["findmnt", "-n", "-o", "SOURCE", "--target", str(mount)],
+                             capture_output=True, text=True, check=False)
+        src = out.stdout.strip()
+        if src:
+            subprocess.run(["udisksctl", "unmount", "--no-user-interaction", "-b", src],
+                           check=False)
+    return not os.path.ismount(mount)
+
+
+def safe_eject_ipod(mount: Optional[Path]) -> None:
+    """Unmount and eject safely (never udisksctl power-off)."""
+    blk = find_ipod_blockdev()
+    if mount is not None:
+        unmount_ipod_mount(mount)
+    if blk:
+        subprocess.run(["eject", blk], check=False)
+
+
+def parse_info(raw: bytes) -> dict:
+    if len(raw) < INFO_STRUCT.size:
+        raise RuntimeError(f"short PING reply ({len(raw)} B)")
+    (
+        magic,
+        ver,
+        flags,
+        ts_us,
+        ring_used,
+        ring_dropped,
+        trace_mask,
+        peek_addr,
+        snap_addr,
+        snap_bytes,
+        snap_count,
+        _res,
+    ) = INFO_STRUCT.unpack_from(raw, 0)
+    if magic != MAGIC_INFO:
+        raise RuntimeError(f"unexpected magic 0x{magic:08x} (hwprobe.rvx not loaded); "
+                           f"raw {raw[:INFO_STRUCT.size].hex()}")
+    active_flags = [name for bit, name in FLAG_NAMES.items() if flags & (1 << bit)]
+    return {
+        "proto_ver": ver,
+        "flags": flags,
+        "flag_names": active_flags,
+        "ts_us": ts_us,
+        "ring_used": ring_used,
+        "ring_dropped": ring_dropped,
+        "trace_mask": trace_mask,
+        "peek_addr": peek_addr,
+        "snap_addr": snap_addr,
+        "snap_bytes": snap_bytes,
+        "snap_count": snap_count,
+    }
+
+
+def decode_snapshot_bytes(raw: bytes) -> dict:
+    if len(raw) < SNAP_HDR_STRUCT.size:
+        raise RuntimeError(f"short snapshot ({len(raw)} B)")
+    (
+        magic,
+        ver,
+        n_blocks,
+        ts_us,
+        cpsr,
+        sctlr,
+        ttbr0,
+        hwvr,
+        flags,
+        ring_used,
+        ring_dropped,
+        total_bytes,
+    ) = SNAP_HDR_STRUCT.unpack_from(raw, 0)
+    if magic != MAGIC_SNAP:
+        raise RuntimeError(f"bad snapshot magic 0x{magic:08x}")
+    off = SNAP_HDR_STRUCT.size
+    blocks = []
+    for _ in range(n_blocks):
+        if off + SNAP_BLK_STRUCT.size > len(raw):
+            break
+        base, blen = SNAP_BLK_STRUCT.unpack_from(raw, off)
+        off += SNAP_BLK_STRUCT.size
+        words = []
+        for w in range(0, min(blen, len(raw) - off), 4):
+            words.append(struct.unpack_from("<I", raw, off + w)[0])
+        off += blen
+        blocks.append({
+            "name": BLOCK_NAMES.get(base, f"MMIO_{base:08x}"),
+            "base": f"0x{base:08x}",
+            "len": blen,
+            "words": [f"0x{x:08x}" for x in words],
+        })
+    return {
+        "version": ver,
+        "ts_us": ts_us,
+        "cpsr": f"0x{cpsr:08x}",
+        "sctlr": f"0x{sctlr:08x}",
+        "ttbr0": f"0x{ttbr0:08x}",
+        "hwvr": f"0x{hwvr:08x}",
+        "flags": f"0x{flags:08x}",
+        "ring_used": ring_used,
+        "ring_dropped": ring_dropped,
+        "total_bytes": total_bytes,
+        "blocks": blocks,
+    }
+
+
+def decode_events(raw: bytes) -> List[dict]:
+    events = []
+    for off in range(0, len(raw) - (len(raw) % EVENT_STRUCT.size), EVENT_STRUCT.size):
+        ts, kind, flags, a0, a1, a2, a3 = EVENT_STRUCT.unpack_from(raw, off)
+        events.append({
+            "ts_us": ts,
+            "kind": EVENT_NAMES.get(kind, f"EV_{kind}"),
+            "flags": flags,
+            "a0": f"0x{a0:08x}",
+            "a1": f"0x{a1:08x}",
+            "a2": f"0x{a2:08x}",
+            "a3": f"0x{a3:08x}",
+        })
+    return events
+
+
+def decode_trace_segment(raw: bytes, name: str = "") -> dict:
+    """Decode one `trace.N.bin` (v2) or legacy `trace.bin` (v1) segment."""
+    if len(raw) < TRAC_HDR_V1_STRUCT.size:
+        raise RuntimeError(f"short trace {name}: {len(raw)} B")
+    magic = struct.unpack_from("<I", raw, 0)[0]
+    version = struct.unpack_from("<H", raw, 4)[0]
+    if magic != MAGIC_TRAC:
+        raise RuntimeError(f"bad trace magic 0x{magic:08x} in {name}")
+    if version == 2 and len(raw) < TRAC_HDR_V2_STRUCT.size:
+        raise RuntimeError(f"short v2 trace {name}: {len(raw)} B, need 28")
+    if version == 1:
+        _, _, _res, ts, cnt, dropped = TRAC_HDR_V1_STRUCT.unpack_from(raw, 0)
+        seq = None
+        first_ts = None
+        off = TRAC_HDR_V1_STRUCT.size
+    elif version == 2:
+        _, _, _res, ts, cnt, dropped, seq, first_ts = TRAC_HDR_V2_STRUCT.unpack_from(raw, 0)
+        off = TRAC_HDR_V2_STRUCT.size
+    else:
+        raise RuntimeError(f"trace {name}: unsupported version {version}")
+    avail = (len(raw) - off) // EVENT_STRUCT.size
+    n = min(cnt, avail)
+    return {
+        "file": name,
+        "version": version,
+        "ts_us": ts,
+        "count": n,
+        "header_count": cnt,
+        "truncated": n < cnt,
+        "dropped": dropped,
+        "seq": seq,
+        "first_ts": first_ts,
+        "events": decode_events(raw[off:off + n * EVENT_STRUCT.size]),
+    }
+
+
+def load_trace_segments(src_dir: Path) -> Tuple[List[dict], List[Tuple[int, int]]]:
+    """Read every trace segment and report sequence gaps.
+
+    Segments are ordered by `seq`; a legacy `trace.bin` has no sequence and is
+    returned first. A gap is a missing segment file; a first seq above 0 means
+    the file window already overwrote earlier flushes of the session.
+    """
+    segments = []
+    for p in sorted(src_dir.glob("trace.*.bin")):
+        segments.append(decode_trace_segment(p.read_bytes(), p.name))
+    legacy = src_dir / "trace.bin"
+    if legacy.is_file():
+        segments.append(decode_trace_segment(legacy.read_bytes(), legacy.name))
+    segments.sort(key=lambda s: (s["seq"] is not None, s["seq"] or 0))
+    seqs = [s["seq"] for s in segments if s["seq"] is not None]
+    gaps = [(a + 1, b - 1) for a, b in zip(seqs, seqs[1:]) if b - a > 1]
+    return segments, gaps
+
+
+def live_peek_range(usb: LibUsbClient, addr: int, length: int) -> bytes:
+    out = bytearray()
+    cur = addr
+    while len(out) < length:
+        chunk = min(64, length - len(out))
+        if cur != 0:
+            wval = (cur >> 16) & 0xFFFF
+            widx = cur & 0xFFFF
+        else:
+            wval = 0
+            widx = 0
+        # Always send explicit address first packet, then let firmware auto-increment.
+        if len(out) == 0:
+            data = usb.ctrl_in(0xC0, REQ_PEEK, (cur >> 16) & 0xFFFF, cur & 0xFFFF, chunk)
+        else:
+            data = usb.ctrl_in(0xC0, REQ_PEEK, 0, 0, chunk)
+        if not data:
+            break
+        out.extend(data)
+        cur += len(data)
+    return bytes(out)
+
+
+def print_snap_summary(snap: dict) -> None:
+    print(
+        f"Snapshot ts={snap['ts_us']}us hwvr={snap['hwvr']} sctlr={snap['sctlr']} "
+        f"ttbr0={snap['ttbr0']} cpsr={snap['cpsr']} ring_used={snap['ring_used']} "
+        f"dropped={snap['ring_dropped']} blocks={len(snap['blocks'])}"
+    )
+    interesting = ("SYSINFO", "CLKCON", "MIU", "VIC0", "VIC1", "EDGEIC", "LCD",
+                   "DISP", "I2C0", "I2S0", "SM1_CTL", "SM1_ID", "USB_OTG_GLB", "USB_OTG_DEV")
+    for b in snap["blocks"]:
+        if b["name"] in interesting:
+            preview = " ".join(b["words"][:8])
+            print(f"  {b['name']:12s} @ {b['base']} ({b['len']:3d}B): {preview}")
+
+
+def install_extension(src: Path, dst: Path, expected_sha: str) -> str:
+    """Copy through .new, flush, verify, rename, then flush the directory.
+
+    The old file is untouched until the verified rename, so a failed copy or a
+    power loss cannot leave a partial hwprobe.rvx in Reprise/Extensions.
+    """
+    tmp = dst.with_name(dst.name + ".new")
+    try:
+        with src.open("rb") as fi, tmp.open("wb") as fo:
+            shutil.copyfileobj(fi, fo, 65536)
+            fo.flush()
+            os.fsync(fo.fileno())
+        actual = sha256_file(tmp)
+        if actual != expected_sha:
+            raise RuntimeError(f"SHA-256 mismatch after copy ({expected_sha} != {actual})")
+        os.replace(tmp, dst)
+        try:
+            dir_fd = os.open(dst.parent, os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            # FAT32 directories do not support fsync; the file fsync above and
+            # the caller's os.sync() are the durable steps there.
+            pass
+        return actual
+    except Exception:
+        try:
+            tmp.unlink()
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def cmd_install(args: argparse.Namespace) -> int:
+    src = Path(args.rvx)
+    if not src.is_file():
+        raise RuntimeError(f"missing {src}; run `make -C tools/classic-hwprobe all` first")
+    mount = Path(args.mount) if args.mount else find_ipod_mount()
+    if mount is None:
+        raise RuntimeError("iPod Classic FAT32 volume not mounted (is it in USB Config 1 / Disk Mode?)")
+    ext_dir = mount / "Reprise/Extensions"
+    ext_dir.mkdir(parents=True, exist_ok=True)
+    dst = ext_dir / "hwprobe.rvx"
+    h_src = sha256_file(src)
+    install_extension(src, dst, h_src)
+    os.sync()
+    print(f"Installed {dst} ({src.stat().st_size} B, sha256={h_src[:16]}...)")
+    print("RepriseOS loads extensions at boot; turn HW Probe on in Settings > Extensions.")
+    if args.reboot:
+        req = mount / "iPod_Control/Device/RepriseReboot1.req"
+        req.parent.mkdir(parents=True, exist_ok=True)
+        req.write_bytes(b"RBR1")
+        os.sync()
+        print(f"Wrote reboot request {req} (\"RBR1\")")
+    if args.eject:
+        safe_eject_ipod(mount)
+        print("Ejected iPod Classic safely.")
+    return 0
+
+
+def cmd_mode(args: argparse.Namespace) -> int:
+    target = args.mode
+    if target in ("charge-only", "normal"):
+        flag_line = "charge-only\n" if target == "charge-only" else "msc\n"
+        mount = Path(args.mount) if getattr(args, "mount", None) else find_ipod_mount()
+        if mount is not None:
+            ddir = mount / "Reprise/Data/Extensions/hwprobe"
+            ddir.mkdir(parents=True, exist_ok=True)
+            (ddir / "mode.txt").write_text(flag_line)
+            subprocess.run(["sync"], check=True)
+            print(f"Wrote {ddir / 'mode.txt'}: {flag_line.strip()}")
+            print("Applies at the next boot or disk-mode exit; "
+                  "`mode live` switches the running session.")
+            return 0
+        usb = LibUsbClient()
+        usb.open()
+        try:
+            usb.ctrl_out(0x40, REQ_CONTROL, CTL_CHARGE_ONLY, 1 if target == "charge-only" else 0)
+            print(f"Set live USB Charge-Only = {target == 'charge-only'}")
+        finally:
+            usb.close()
+        return 0
+
+    usb = LibUsbClient()
+    usb.open()
+    try:
+        cur = usb.get_config()
+        want = 2 if target == "live" else 1
+        if target == "live":
+            mount = find_ipod_mount()
+            if mount is not None and not unmount_ipod_mount(mount):
+                raise RuntimeError(f"could not unmount {mount}; refusing to switch configuration")
+        else:
+            # Ensure Charge-Only is disabled before restoring Config 1 MSC.
+            try:
+                usb.ctrl_out(0x40, REQ_CONTROL, CTL_CHARGE_ONLY, 0)
+            except LibUsbError:
+                pass
+        if cur != want:
+            usb.set_config(want)
+        print(f"Switched iPod USB configuration: {cur} -> {want} ({target})")
+    finally:
+        usb.close()
+    return 0
+
+
+def cmd_ping(_args: argparse.Namespace) -> int:
+    usb = LibUsbClient()
+    usb.open()
+    try:
+        cfg = usb.get_config()
+        raw = usb.ctrl_in(0xC0, REQ_PING, 0, 0, 64)
+        info = parse_info(raw)
+        print(
+            f"iPod Classic cfg={cfg} v{info['proto_ver']} ts={info['ts_us']}us "
+            f"flags={info['flag_names']} ring={info['ring_used']}/{info['ring_dropped']} "
+            f"mask=0x{info['trace_mask']:04x} peek=0x{info['peek_addr']:08x} "
+            f"snap=0x{info['snap_addr']:08x}({info['snap_bytes']}B #{info['snap_count']})"
+        )
+    finally:
+        usb.close()
+    return 0
+
+
+def cmd_peek(args: argparse.Namespace) -> int:
+    addr = int(args.addr, 0)
+    length = int(args.len, 0)
+    usb = LibUsbClient()
+    usb.open()
+    try:
+        data = live_peek_range(usb, addr, length)
+    finally:
+        usb.close()
+    if args.out:
+        Path(args.out).write_bytes(data)
+    for i in range(0, len(data), 16):
+        chunk = data[i:i + 16]
+        words = " ".join(f"{b:02x}" for b in chunk)
+        ascii_s = "".join(chr(b) if 32 <= b < 127 else "." for b in chunk)
+        print(f"0x{addr + i:08x}: {words:<47s}  |{ascii_s}|")
+    return 0
+
+
+def cmd_snapshot(args: argparse.Namespace) -> int:
+    out_dir = Path(args.out)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    usb = LibUsbClient()
+    usb.open()
+    try:
+        usb.ctrl_out(0x40, REQ_CONTROL, CTL_SNAPSHOT, 0)
+        info = parse_info(usb.ctrl_in(0xC0, REQ_PING, 0, 0, 64))
+        if not info["snap_bytes"]:
+            raise RuntimeError("snapshot buffer is empty")
+        raw = live_peek_range(usb, info["snap_addr"], info["snap_bytes"])
+    finally:
+        usb.close()
+    (out_dir / "snapshot.bin").write_bytes(raw)
+    snap = decode_snapshot_bytes(raw)
+    (out_dir / "snapshot.json").write_text(json.dumps(snap, indent=2) + "\n")
+    print_snap_summary(snap)
+    print(f"Saved {out_dir / 'snapshot.bin'} and {out_dir / 'snapshot.json'}")
+    return 0
+
+
+def cmd_stream(args: argparse.Namespace) -> int:
+    usb = LibUsbClient()
+    usb.open()
+    records: List[dict] = []
+    try:
+        if args.mask is not None:
+            usb.ctrl_out(0x40, REQ_CONTROL, CTL_TRACE_MASK, int(args.mask, 0))
+        deadline = time.monotonic() + args.seconds
+        while time.monotonic() < deadline:
+            raw = usb.ctrl_in(0xC0, REQ_DRAIN_RING, 0, 0, 48)
+            if not raw:
+                time.sleep(0.02)
+                continue
+            evs = decode_events(raw)
+            for ev in evs:
+                records.append(ev)
+                print(
+                    f"[{ev['ts_us']:10d}] {ev['kind']:10s} f={ev['flags']} "
+                    f"{ev['a0']} {ev['a1']} {ev['a2']} {ev['a3']}"
+                )
+    finally:
+        usb.close()
+    if args.out:
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text("".join(json.dumps(r) + "\n" for r in records))
+        print(f"Wrote {len(records)} event(s) to {out_path}")
+    else:
+        print(f"Captured {len(records)} event(s)")
+    return 0
+
+
+def cmd_control(args: argparse.Namespace) -> int:
+    verbs = {
+        "snapshot": CTL_SNAPSHOT,
+        "mask": CTL_TRACE_MASK,
+        "clear": CTL_CLEAR_RING,
+        "charge-only": CTL_CHARGE_ONLY,
+        "flush": CTL_FLUSH_DISK,
+    }
+    usb = LibUsbClient()
+    usb.open()
+    try:
+        usb.ctrl_out(0x40, REQ_CONTROL, verbs[args.verb], int(args.arg, 0))
+        print(f"Sent control {args.verb} ({int(args.arg, 0)})")
+    finally:
+        usb.close()
+    return 0
+
+
+def cmd_pull(args: argparse.Namespace) -> int:
+    mount = Path(args.mount) if args.mount else find_ipod_mount()
+    if mount is None:
+        raise RuntimeError("iPod Classic FAT32 volume not mounted")
+    src_dir = mount / "Reprise/Data/Extensions/hwprobe"
+    out_dir = Path(args.out)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    snap_p = src_dir / "snapshot.bin"
+    if snap_p.is_file():
+        raw = snap_p.read_bytes()
+        (out_dir / "snapshot.bin").write_bytes(raw)
+        snap = decode_snapshot_bytes(raw)
+        (out_dir / "snapshot.json").write_text(json.dumps(snap, indent=2) + "\n")
+        print_snap_summary(snap)
+    else:
+        print(f"No {snap_p} found yet")
+    segments, gaps = load_trace_segments(src_dir)
+    if segments:
+        events = []
+        for seg in segments:
+            (out_dir / seg["file"]).write_bytes(
+                (src_dir / seg["file"]).read_bytes())
+            events.extend(seg["events"])
+        (out_dir / "trace.jsonl").write_text(
+            "".join(json.dumps(e) + "\n" for e in events))
+        seqs = [s["seq"] for s in segments if s["seq"] is not None]
+        span = f"seq {min(seqs)}..{max(seqs)}" if seqs else "legacy"
+        gap_text = f", gaps={gaps}" if gaps else ""
+        # `dropped` is cumulative in the extension; the newest segment carries
+        # the total, so summing segments would count the same drops repeatedly.
+        dropped = max((s["dropped"] for s in segments), default=0)
+        window = f", first={min(seqs)} (window overflow)" if seqs and min(seqs) > 0 else ""
+        truncated = sum(1 for s in segments if s.get("truncated"))
+        trunc_text = f", truncated={truncated}" if truncated else ""
+        print(f"Trace segments={len(segments)} ({span}) events={len(events)}"
+              f" dropped={dropped}{gap_text}{window}{trunc_text}")
+    else:
+        print(f"No trace.*.bin in {src_dir} yet")
+    return 0
+
+
+RVUD_MAGIC = 0x44555652  # "RVUD": RepriseOS USB Debug, protocol v2
+
+
+def cmd_rvud(args) -> int:
+    """RepriseOS USB Debug extension (repriseos.com/extensions/usb-debug).
+
+    The extension answers vendor control requests while Debugging is on in
+    Settings > USB Debug. INFO is the same 0xD0 request hwprobe uses, with its
+    own magic, so the two can be told apart on one device.
+    """
+    usb = LibUsbClient()
+    try:
+        if args.action == "devices":
+            rows = usb.list()
+            if not rows:
+                print("no 05ac:1261 device on USB")
+                return 1
+            for row in rows:
+                raw = b""
+                try:
+                    usb.open(bus=row["bus"], address=row["address"])
+                    raw = usb.ctrl_in(0xC0, 0xD0, 0, 0, 64, timeout_ms=1200)
+                except Exception:
+                    raw = b""
+                finally:
+                    usb.close()
+                    usb = LibUsbClient()
+                rvud = ""
+                if len(raw) >= 8 and int.from_bytes(raw[:4], "little") == RVUD_MAGIC:
+                    rvud = f"  RVUD v{int.from_bytes(raw[4:6], 'little')}"
+                print(f"{row['bus']}:{row['address']}  {row['product'] or '?'}  "
+                      f"serial {row['serial'] or '?'}  {rvud or 'no RVUD'}")
+            return 0
+        bus = address = None
+        if args.bus_address:
+            try:
+                bus_s, addr_s = args.bus_address.split(":", 1)
+                bus, address = int(bus_s, 0), int(addr_s, 0)
+            except ValueError:
+                raise RuntimeError("--bus-address takes BUS:ADDR, e.g. 1:5")
+        elif getattr(args, "serial", None):
+            matches = [r for r in usb.list() if r["serial"] == args.serial]
+            if not matches:
+                raise RuntimeError(f"device serial {args.serial!r} not found on USB")
+            bus, address = matches[0]["bus"], matches[0]["address"]
+        usb.open(bus=bus, address=address)
+        if args.action == "info":
+            raw = usb.ctrl_in(0xC0, 0xD0, 0, 0, 64)
+            print(f"raw: {raw.hex()}")
+            if len(raw) < 60:
+                raise RuntimeError(f"short INFO ({len(raw)} B)")
+            (magic, version, _pad, firmware, build, xfer, pipe, heap_total, heap_free,
+             list_head) = struct.unpack_from("<IHHIIIIIII", raw, 0)
+            (next_off, owner_off, file_off, live_off, peak_off,
+             failure_off) = struct.unpack_from("<HHHHHH", raw, 36)
+            clock, name_buf, flags = struct.unpack_from("<III", raw, 48)
+            if magic != RVUD_MAGIC:
+                raise RuntimeError(f"no RVUD magic (0x{magic:08x})")
+            print(f"version {version}  firmware 0x{firmware:08x}  core 0x{build:08x}")
+            print(f"transfer max {xfer}  display pipe 0x{pipe:08x}  clock {clock} Hz")
+            print(f"heap {heap_free}/{heap_total} free  extension list 0x{list_head:08x}")
+            print(f"record offsets next/owner/file/live/peak/failure = {next_off}/{owner_off}/"
+                  f"{file_off}/{live_off}/{peak_off}/{failure_off}")
+            print(f"extension name buffer 0x{name_buf:08x}  flags 0x{flags:08x}"
+                  f"{'  disk-mode' if flags & 1 else ''}")
+        elif args.action == "read":
+            addr = int(args.arg, 0)
+            length = int(args.value or "16", 0)
+            raw = usb.ctrl_in(0xC0, 0xD1, addr & 0xFFFF, (addr >> 16) & 0xFFFF, length)
+            print(raw.hex())
+        elif args.action == "write":
+            if args.value is None:
+                raise RuntimeError("write needs an address and a value")
+            addr = int(args.arg, 0)
+            value = int(args.value, 0)
+            usb.ctrl_out(0x40, 0xD2, addr & 0xFFFF, (addr >> 16) & 0xFFFF)
+            usb.ctrl_out(0x40, 0xD3, value & 0xFFFF, (value >> 16) & 0xFFFF)
+            print(f"wrote 0x{value:08x} at 0x{addr:08x}")
+        elif args.action == "disk-mode":
+            if args.arg not in ("on", "off"):
+                raise RuntimeError("disk-mode takes on or off")
+            usb.ctrl_out(0x40, 0xE8, 1 if args.arg == "on" else 0, 0)
+            print(f"disk mode {args.arg}")
+        elif args.action == "input":
+            kind = int(args.arg, 0)
+            argument = int(args.value or "0", 0)
+            usb.ctrl_out(0x40, 0xD4, kind, argument)
+            print(f"input kind {kind} argument {argument}")
+        elif args.action == "extensions":
+            raw = usb.ctrl_in(0xC0, 0xD0, 0, 0, 64)
+            if len(raw) < 60 or int.from_bytes(raw[:4], "little") != RVUD_MAGIC:
+                raise RuntimeError("no RVUD info")
+            head = int.from_bytes(raw[32:36], "little")
+            next_off, _owner_off, file_off, live_off, peak_off, failure_off = struct.unpack_from(
+                "<HHHHHH", raw, 36
+            )
+            record = max(160, file_off + 32)
+            pointer = head
+            for _ in range(64):
+                if not pointer:
+                    break
+                block = usb.ctrl_in(0xC0, 0xD1, pointer & 0xFFFF, (pointer >> 16) & 0xFFFF,
+                                    record)
+                if len(block) < record:
+                    raise RuntimeError(f"short record at 0x{pointer:08x}")
+                next_pointer = int.from_bytes(block[next_off:next_off + 4], "little")
+                live = int.from_bytes(block[live_off:live_off + 2], "little")
+                peak = int.from_bytes(block[peak_off:peak_off + 2], "little")
+                failure = int.from_bytes(block[failure_off:failure_off + 2], "little")
+                name = block[file_off:].split(b"\0", 1)[0].decode(errors="replace")
+                print(f"0x{pointer:08x}  {name:24}  live {live:6}  peak {peak:6}  failure {failure}")
+                pointer = next_pointer
+        elif args.action == "screen":
+            usb.ctrl_out(0x40, 0xD7, 0, 0)
+            raw = b""
+            for _ in range(40):
+                raw = usb.ctrl_in(0xC0, 0xD8, 0, 0, 4096)
+                if len(raw) >= 12 and raw[4] == 1:
+                    break
+                time.sleep(0.1)
+            if len(raw) < 12 or raw[:4] != b"RVSC":
+                raise RuntimeError(f"no screen capture (header {raw[:12].hex()})")
+            if raw[4] != 1:
+                raise RuntimeError("the screen capture is still pending")
+            count = int.from_bytes(raw[6:8], "little")
+            total = int.from_bytes(raw[8:12], "little")
+            print(f"capture: {count} records, {total} bytes")
+            offset = 12
+            for _ in range(count):
+                if offset + 17 > len(raw):
+                    break
+                length = raw[offset + 16]
+                text = raw[offset + 17:offset + 17 + length].decode(errors="replace")
+                print(f"  {text}")
+                offset += (17 + length + 3) & ~3
+        elif args.action == "clock":
+            raw = usb.ctrl_in(0xC0, 0xD9, 0, 0, 4)
+            print(int.from_bytes(raw[:4], "little"))
+        elif args.action == "reset":
+            usb.ctrl_out(0x40, 0xDF, 0, 0)
+            print("warm reset requested")
+        return 0
+    finally:
+        usb.close()
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description="Control & read S5L8702 hwprobe.rvx over USB/disk")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sp = sub.add_parser("install", help="Copy hwprobe.rvx onto mounted iPod Classic")
+    sp.add_argument("--rvx", default=str(DEFAULT_RVX))
+    sp.add_argument("--mount", default=None)
+    sp.add_argument("--reboot", action="store_true", help="Write RepriseReboot1.req before eject")
+    sp.add_argument("--eject", action="store_true", help="Safely unmount & eject /dev/sdX")
+    sp.set_defaults(fn=cmd_install)
+
+    sp = sub.add_parser("mode", help="Switch USB config (live/msc) or Charge-Only mode")
+    sp.add_argument("mode", choices=["live", "msc", "charge-only", "normal"])
+    sp.add_argument("--mount", default=None, help="Mounted iPod volume for the file-driven switch")
+    sp.set_defaults(fn=cmd_mode)
+
+    sp = sub.add_parser("ping", help="Query hwprobe.rvx status over USB EP0")
+    sp.set_defaults(fn=cmd_ping)
+
+    sp = sub.add_parser("peek", help="Read memory/MMIO from live iPod Classic over USB EP0")
+    sp.add_argument("addr")
+    sp.add_argument("len")
+    sp.add_argument("--out", default=None)
+    sp.set_defaults(fn=cmd_peek)
+
+    sp = sub.add_parser("snapshot", help="Capture and decode live S5L8702 MMIO snapshot")
+    sp.add_argument("--out", default=str(REPO_ROOT / "firmware/.cache/classic/captures/latest"))
+    sp.set_defaults(fn=cmd_snapshot)
+
+    sp = sub.add_parser("stream", help="Stream live logic-analyzer events over USB EP0")
+    sp.add_argument("--seconds", type=float, default=5.0)
+    sp.add_argument("--mask", default=None)
+    sp.add_argument("--out", default=None)
+    sp.set_defaults(fn=cmd_stream)
+
+    sp = sub.add_parser("control", help="Send EP0 control verb to hwprobe.rvx")
+    sp.add_argument("verb", choices=["snapshot", "mask", "clear", "charge-only", "flush"])
+    sp.add_argument("arg", nargs="?", default="0")
+    sp.set_defaults(fn=cmd_control)
+
+    sp = sub.add_parser("pull", help="Pull & decode snapshot.bin / trace.bin from mounted iPod")
+    sp.add_argument("--mount", default=None)
+    sp.add_argument("--out", default=str(REPO_ROOT / "firmware/.cache/classic/captures/disk"))
+    sp.set_defaults(fn=cmd_pull)
+
+    sp = sub.add_parser("rvud", help="Control the RepriseOS USB Debug extension (RVUD)")
+    sp.add_argument("action", choices=["info", "read", "write", "disk-mode", "input",
+                                       "clock", "reset", "extensions", "screen",
+                                       "devices"])
+    sp.add_argument("arg", nargs="?", default=None)
+    sp.add_argument("value", nargs="?", default=None)
+    sp.add_argument("--bus-address", default=None, metavar="BUS:ADDR",
+                     help="which 05ac:1261 to use, as libusb bus:address; needed when "
+                          "the desk iPod and a vPod are both attached (see `rvud devices`)")
+    sp.add_argument("--serial", default=None, metavar="SERIAL",
+                     help="which 05ac:1261 to use by USB serial number (see `rvud devices`)")
+    sp.set_defaults(fn=cmd_rvud)
+
+    args = p.parse_args()
+    try:
+        return args.fn(args)
+    except Exception as exc:
+        print(f"classic-probe: error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,19 @@
+id = "wifi"
+name = "Wi-Fi"
+description = "View Wi-Fi connection status, scan access points and manage saved networks from Settings."
+version = "0.1.0"
+author = "RepriseOS contributors"
+license = "GPL-3.0-only"
+repository = "https://github.com/ryan-specter/y2linux-vpod"
+api = "2.12"
+stability = "beta"
+category = "system"
+
+[[module]]
+name = "main"
+trigger = "always"
+
+[[asset]]
+name = "settings-wifi"
+file = "assets/settings-wifi.png"
+kind = "icon"

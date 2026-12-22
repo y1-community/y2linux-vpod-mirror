@@ -1,0 +1,57 @@
+#!/bin/sh
+# peers: the lab's machine table, sourced by tools/council and tools/mailbox so
+# an address or key is changed in one place.
+#
+#   . tools/peers
+#   peer_host mac      -> ryan@192.168.1.217
+#   peer_dir  mac      -> /Users/ryan/y2linux-vpod/comms
+#   peer_key  mac      -> $HOME/.ssh/mac_ed25519
+#
+# The player is reached with its own key but cannot open SSH to a current
+# OpenSSH from its dropbear client (docs/REMOTE-LAB.md), so callers must treat
+# a player-originated send as a local note plus a request file, never as a
+# delivery attempt. Directories are the lab's real paths, which the callers
+# quote rather than split.
+
+peer_host() {
+	case $1 in
+	linux) echo "deck@192.168.1.253" ;;
+	mac) echo "ryan@192.168.1.217" ;;
+	player) echo "root@192.168.1.248" ;;
+	*) return 1 ;;
+	esac
+}
+
+peer_dir() {
+	case $1 in
+	# The Linux checkout's path contains spaces; the callers quote it. The
+	# symlink ~/iridium points at the same tree on the Linux host.
+	linux) echo "/home/deck/Downloads/iPod Classic 7G OS on Innioasis Y2 atop Y2Linux instead of reborn with ability to add patches and tweaks in a cydia like fashion to iPod OS and support for 360p resolution with upscaling of assets/comms" ;;
+	mac) echo "/Users/ryan/y2linux-vpod/comms" ;;
+	player) echo "/data/podium/comms" ;;
+	*) return 1 ;;
+	esac
+}
+
+peer_key() {
+	case $1 in
+	linux) echo "$HOME/.ssh/iridium_linux_ed25519" ;;
+	mac) echo "$HOME/.ssh/mac_ed25519" ;;
+	player) echo "$HOME/.ssh/y2_ed25519" ;;
+	*) return 1 ;;
+	esac
+}
+
+peer_all() { echo "linux mac player"; }
+
+# peer_tick prints the remote command that runs one scheduled session. It owns
+# the checkout path as well as the address, and stamps the wake flag so a woken
+# peer does not wake another one back (bounded to one hop per scheduled run).
+peer_tick() {
+	case $1 in
+	mac) echo "cd ~/y2linux-vpod && VPOD_COUNCIL_PEER=1 tools/council tick" ;;
+	linux) echo "cd ~/iridium && VPOD_COUNCIL_PEER=1 tools/council tick" ;;
+	player) echo "VPOD_COUNCIL_PEER=1 /data/podium/bin/council tick" ;;
+	*) return 1 ;;
+	esac
+}
