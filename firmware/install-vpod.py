@@ -124,6 +124,7 @@ BUILT = [
     (POC / "podium-flags", "usr/bin/podium-flags", 0o755),
     (POC / "podium-flagdisk", "usr/bin/podium-flagdisk", 0o755),
     (POC / "podium-thermal", "usr/bin/podium-thermal", 0o755),
+    (POC / "podium-charge", "usr/bin/podium-charge", 0o755),
     # Iridium: the desktop launcher, its wheel pointer, self-repair, vPod
     # drive and scripted test keypad
     (POC / "iridium-desktop", "usr/bin/iridium-desktop", 0o755),
@@ -147,6 +148,9 @@ BUILT = [
     (POC / "iridium-rbroot", "usr/bin/iridium-rbroot", 0o755),
     (POC / "iridium-rbupdate", "usr/bin/iridium-rbupdate", 0o755),
     (POC / "iridium-fetch", "usr/bin/iridium-fetch", 0o755),
+    # One installer for games, apps and extensions (Extras in RepriseOS and
+    # Iridium's own menus both call it).
+    (POC / "iridium-install", "usr/bin/iridium-install", 0o755),
     (POC / "iridium-extension-catalog", "usr/bin/iridium-extension-catalog", 0o755),
     (POC / "iridium-reprise-update", "usr/bin/iridium-reprise-update", 0o755),
     (POC / "iridium-reprise-update.sh", "usr/bin/iridium-reprise-update.sh", 0o755),

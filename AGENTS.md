@@ -379,6 +379,28 @@ is not advisory: it decides the order of work and what "done" means.
   `docs/HARDWARE-MAP.md`. `.agents/skills/ipod-hardware/SKILL.md` is carried in
   every council prompt for that reason. A fact with no source stays an open
   question in `comms/`, never a row.
+- **Commit, push and install as the work lands (owner, 2026-12-23):** whoever
+  finishes a piece commits it within the hour, in small commits that say what
+  changed, which check passed and what is still open. Work of another agent that
+  builds and passes its tests is committed the same way; nobody waits for its
+  author. After each round `tools/push-public` puts the filtered copy on GitHub
+  (never push `master` itself) and the build goes on the player under the lock,
+  so this repository, GitHub and the player never fall behind the work.
+- **Hand over before your limit (owner, 2026-12-23):** an agent that has used
+  about 80 % of its usage window commits what it has, writes a hand-over note in
+  `comms/` (what is done, what is running, the next steps in order, which files
+  are free) and prompts another agent to carry on at once: Claude and Antigravity
+  hand over to Freebuff, Freebuff to Antigravity or Claude. The agent that takes
+  over prompts the first one again when its limit has reset. No stretch of the
+  night goes without somebody working.
+- **All of the owner's skills, on every prompt, passed on (owner, 2026-12-23):** the list
+  and how to use it are in `.agents/skills/vpod-mission/SKILL.md`, "Every prompt". It holds
+  for a prompt you get, one you write for yourself and one you send. The work ends with
+  every feature used on the player as an owner uses it.
+- **Test network (owner, 2026-12-23):** `test-network.credentials.md` in this folder
+  (git-ignored) holds the Wi-Fi for set-up tests after an erase or a reset, in Mac and in
+  Windows format. Type it only on the player's own Wi-Fi pages. It never goes into a
+  tracked file, a note, a prompt, a log or a picture; `tools/push-public` checks for it.
 - **Cadence:** work is committed as it lands, with the check that proved it in
 the handoff log. A long-running effort leaves the next agent a runnable next
   step, not a summary.
@@ -462,6 +484,8 @@ what it measured.
 
 ### Handoff log (newest first; one line per change that is live on the player)
 
+- 2026-12-23 00:45Z (Freebuff deploy; **Extras/installing and real Bluetooth headphones not exercised live**) `podium-conduit` `fdca0736`, `podium-emulator` `ad593946`, `podium-radio` `1059fc34`, `podium-radio-ctl` `e2c9e8cf`, `podium-charge` `0eadd17a`, `iridium-profile` `35c2ed41`, `S90conduit` `79115a34`; backup `/data/podium/backups/deploy-20261223T0045`. RepriseOS starts; Extras uses `iridium-install`; charge guard live (no plug-mark flicker after 00:57:41); Bluetooth watcher running. Open: language screen still asks every start even with profile Preferences md5-identical; Folder Sync showed "iTunesDB track size bad" once; `y2pod` SSH alias is stale (.72), live Y2 is .90 via `y2.sh`.
+- 2026-12-23 00:38Z (tree of `25561af4` and extension set of `ecc5ba91` on the Y2; **Rockbox and YouTube Music not run on it yet**) Claude on the Mac, lock released. `runner-y2` `38d55f6f`, `iridium-games` `b72a8b8d`, `iridium-install` `55bec676`, `iridium-reprise-extensions` `225d551a`, `iridium-youtube` `a460c228`, `iridium-youtube-ctl` `46af81da`, `podium-conduit` `23ec99b3`, `podium-library` `bd30813d`, `podium-radio` `6277101b`, `podium-usbd` `229a9583`; `folder-sync`, `extension-manager`, `wifi`, `bluetooth`, `youtube-music` in the guest set. RepriseOS starts, the Mac mounts and ejects its disk. Old copies: `/data/podium/backups/deploy-20261223T0025`, `set-20261223T0025`. Open: language question at a start (asked for the language again [0.0, 0.0, 0.0] row 0).
 - 2026-12-22 20:58Z (first Finder sync on the owner's Y2, Default mode; **Alternative mode, Windows and Rockbox not run on the player**) Claude on the Mac, lock `claude deploy-and-sync-tests`. The player had no `fw-38.9.0.5` (no package ever carried it, `676dcd3c`); copied, RepriseOS starts. Live now: `podium-conduit`, `podium-emulator`, `podium-radio`, `podium-drive`, `iridium-split`, `iridium-youtube*`, `iridium-splash`, `S02iridium-split` of 20:31Z, runner `1c6f4931` (USB: leftover answers are dropped after a bulk-only reset, INQUIRY is not a mounted disk; clicker change; both uncommitted until RepriseOS **and** Rockbox pass, `comms/20261222T2036Z`). `/usr/bin/iridium-vpod` is the **16:56Z copy on purpose**: the 20:25Z one repaired a card that was open. It still loses RepriseOS's extensions at a start; replace it with the one of `c1ce77f4` at the next deploy. Old copies: `/data/podium/backups/deploy-20261222T20*`. Proof: `docs/evidence/2026-12-22-y2-first-start/`. Open: a garbled pane once (`comms/20261222T2056Z`), a sync of 221 songs that ended early, songs downloaded on the player are removed by the first Finder sync. GitHub `main` is `3f474fcb` (filtered tree of `962f5f6f`; how: `firmware/.cache/firstrun/` notes in the journal).
 - 2026-12-21 10:10Z (runner + podium-usbd installed on the owner's go-ahead; **guest USB mounts on the Mac again**) Claude on the Mac, lock `claude install-runner-usbd`. `/data/podium/guest/runner-y2` `6986dd3687e802354d564cf8383606fd` (previous kept as `runner-y2.prev-claude`, was `fe34af71`) and `/usr/bin/podium-usbd` `9cd91f48053aefe397bf46df541ff263` (previous `podium-usbd.prev-claude`, was `f17cef87`); `iridium-repair snapshot` taken, check clean (35 files). The Y2 had rebooted at ~09:42Z, so ntpd no longer held `/dev/raw-gadget`. `S90conduit restart` loaded both (usbd log `started (generation 2)`, the old copy exited). Measured: the guest enumerates `05ac:1261`, serial `000A2700137F2820`, answers INQUIRY pages 0xf2-0xf9, READ CAPACITY 25287423 x 4096 B, and macOS mounts `RYAN'S Y2`. Runner `6986dd36` does not include `ccb5768` (cable-sim withdraws the host for the FM remote). **Not verified yet:** eject, Connect now, cable replug, camera frame.
 - 2026-12-21 02:20Z (**HFS+ write rule rolled back**; HFS+ is read-only from Linux again) Claude on the Mac. `/usr/bin/iridium-vpod` `f8730dfd1399bc538eb5d125a029e142` replaces `0219b8b9` from the 01:52Z entry below. Measured on the Y2 in `/tmp` (no card, no guest): the 6.18 kernel's hfsplus writer leaves a catalog `fsck.hfsplus -f -n` cannot verify after 6-11 `mkdir`s in a fresh `mkfs.hfsplus` volume (64/96 MB, 2048/4096-byte blocks); the 01:52Z "plain and -J volumes OK" result was a lucky nesting. Mac-format setup still leaves the volume for the Mac to initialise (`43fd044` reverted before deploy). Still live from 01:52Z and safe: `iridium-split` `d9f900c8`, `iridium-format-vpod` `a737c871` (BusyBox dd fallback), `podium-conduit` `900b381c` (no GPU presenter row). Snapshotted 02:27Z (`iridium-repair check` clean; Freebuff's 02:10Z snapshot had captured `0219b8b9`). Owner card is FAT32, so the rule never ran on it.
