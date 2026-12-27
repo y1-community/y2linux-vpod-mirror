@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "generated_at": "2026-12-22T22:52:41Z",
+  "generated_at": "2026-12-27T10:48:26Z",
   "source_repo": "ryan-specter/y2linux-vpod",
   "source_fallback_repo": "",
   "mirror_repo": "y1-community/y2linux-vpod-mirror",
@@ -68,6 +68,89 @@
   ],
   "releases": [
     {
+      "tag": "0.9.0",
+      "title": "Portable Flashing Package: Preview development build: Iridium Full 0.9.0 (Y2Linux 1.0.0 beta 9.3.71)",
+      "source_title": "Preview development build: Iridium Full 0.9.0 (Y2Linux 1.0.0 beta 9.3.71)",
+      "source_url": "https://github.com/ryan-specter/y2linux-vpod/releases/tag/0.9.0",
+      "source_fallback_url": "",
+      "published_at": "2026-12-24T03:40:22Z",
+      "prerelease": false,
+      "source_notes": "Preview development build. Not a finished release.\n\nIridium Full for the Innioasis Y2: the master build with Iridium, vPod, all firmware choices and the Linux desktop. For power users and people who want to tinker with Linux on a Y2. If you simply want one iPod classic firmware, choose that firmware in Innioasis Updater instead.\n\nInstall:\n\n- In Innioasis Updater CE, choose Iridium (dev) for Y2 and click Install. These Updater CE entries are coming soon.\n\n- Or download rom_y2.zip from this release and use it with Innioasis Updater, SP Flash Tool (Download Only), or mtkclient.\n\n- Back up your card and music first. Flashing erases the player. A new microSD card is set up as FAT32.\n\nWhat changed in this build (r8, 27 December 2026):\n\n- Keyboards: Next finishes a text entry without adding a space; holding OK no longer finishes an entry. The three sets (abc, ABC and 123 with digits and every sign), a space key in each set, Previous deletes (held clears) and Play changes the set are shared by Iridium, RepriseOS's keyboard, the Better Keyboard extension and Rockbox's Better Keyboard plugin.\n\n- Search fields: with nothing typed, Back/Menu goes back to the previous page (as iPod classic search does). With text typed, Back/Menu dismisses the keyboard and leaves the results scrollable; Back/Menu again goes back. Iridium YouTube search and RepriseOS YouTube Music search both do this. In Rockbox YouTube Music, Next confirms the search and an empty search returns to the previous page.\n\n- Wi-Fi passwords: after typing a password and pressing Next/Done, a confirm tray asks Connect, Change Password or Back to List. Connect joins, Change Password reopens the keyboard with the typed text kept, and Back to List joins nothing. Dismissing an empty password field goes straight back to the network list with no tray. This applies to Iridium's Wi-Fi pages (Settings and setup), the RepriseOS Wi-Fi extension and the Rockbox Wi-Fi plugin.\n\n- RepriseOS extensions updated: wifi 0.1.2 and youtube-music 0.5.3. The rebuilt .rvx files are in the guest set and the packages catalog.\n\n- Rockbox add-ons rebuilt: wi-fi.rock (confirm tray), youtube_music.rock and better_keyboard.rock.\n\n- Shared fixes are in all six first-install flavours; only the curated firmware differs.\n\n- Iridium Full carries the Linux desktop root: 2933 desktop system-image files and 2253 desktop data entries, with 3223 vPod files in Y2ROOT.\n\nEarlier changes (24 December 2026 build):\n\n- Iridium Full again ships the full selector. This rebuild stages RepriseOS, Rockbox 6G, PodBox, RockPod, iPod Classic and the Linux desktop from the first-install zip, so the Rockbox builds are offered and start from the selector again.\n\n- Restored the video decoder helper at /data/podium/bin/podium-video in every first-install image. The iPod Videos menu now decodes movies to proper frames instead of green corrupted pixels. The helper reports the film's audio rate: 48 kHz movie sound plays through the guest and the output returns to 44.1 kHz for music. The builder now refuses to make a guest image without the helper.\n\n- Onboarding, erase and reset default to FAT32. The Developer erase row is now simply Erase. HFS+ stays experimental as Erase as HFS+ under Settings > Developer.\n\n- Normal setup boots the prepared guest. If starting the guest fails, the ready page reads \"Your iPod is ready\" then \"Click start to begin, then connect to your computer to add music, videos, photos, games (or whatever you like)\", with a Start button.\n\n- Our own RepriseOS extensions are published in repriseOS-extensions/packages/ in ryan-specter/y2linux-vpod and embedded in every image at /data/podium/own-extensions/. The player merges this catalog over the official RepriseOS catalog, so own ids win and offline use still works.\n\n- Own extensions can carry Linux files in a linux tar.gz payload. YouTube Music does this. The files stage with the extension, apply with backups, restore after a rootfs update, and restore on removal.\n\n- Added Update Extensions to RepriseOS Get More..., Iridium Get More and Quick Menu Get More. It updates all installed RepriseOS/Iridium/vPod extensions and our Rockbox add-ons. Rockbox add-ons go into every .rockbox and .rockbox-* profile, so they work on any Rockbox fork.\n\n- Official RepriseOS extensions, homebrew apps and games come from the same catalogs as the RepriseOS Installer desktop app. Click-wheel game zips come from ryan-specter/y2linux-vpod with the y1-community mirror as fallback.\n\n- All six first-install flavours carry the same host tools, runner, extensions, own packages/Linux payloads, Rockbox add-ons and HFS+ fixes. Only the curated firmware differs.\n\n- Extras (extension-manager) is version 0.5.0 and shows Update Extensions as its fifth category row. The bridge job for it is op 40.\n\nChecks: built from the r8 tree with --iridium-revision 8 (update sequence 22908). Every zip passed unzip -tq and the builder's byte-level boot image check (BOOTIMG and RECOVERY verified). Host checks passed: Iridium Wi-Fi setup and 240p keyboard tests, RepriseOS Wi-Fi unit tests, Rockbox plugin tests (radio, Wi-Fi, Bluetooth, YouTube Music, themes, power-off, report-bug, Better Keyboard), the charset test, ARM .rock header verification, tools/classic-inputs (34 files) and the extension packaging tests. The rebuilt ARM binaries podium-radio, podium-conduit and iridium-youtube are in the images. No Colima emulator run was made for this build. Built and checked on a computer. Not tested on a Y2: this build has not been flashed or started there. Try first on the Y2: Wi-Fi password Next opens the confirm tray, Change Password keeps the text, an empty password returns to the list, YouTube search Menu hides the keyboard with results and goes back when empty, and Rockbox Wi-Fi and YouTube Music search. SHA-256: 5edc37ecc55fa99686493295aa4f3387271826d3f6a13453d50d050eb77a2b35. The same value is in SHA256SUMS.\n",
+      "assets": [
+        {
+          "name": "rom_y2-windows.zip",
+          "source_asset": "rom_y2.zip",
+          "platform": "windows",
+          "model": "Y2",
+          "type": "Stock",
+          "size": 587102786,
+          "sha256": "36a3c2ecb9f90d196960e3459cb30fe5f0d337024467248928eba0b005f5569b",
+          "url": "https://github.com/y1-community/y2linux-vpod-mirror/releases/download/0.9.0/rom_y2-windows.zip",
+          "fallback_url": "https://github.com/ryan-specter/y2linux-vpod-mirror/releases/download/0.9.0/rom_y2-windows.zip"
+        },
+        {
+          "name": "rom_y2-windows-legacy.zip",
+          "source_asset": "rom_y2.zip",
+          "platform": "windows-legacy",
+          "model": "Y2",
+          "type": "Stock",
+          "size": 472195830,
+          "sha256": "2549b5d24ca46bfba7dcce81a758647fde424ee05dbbd05630403391886ca45a",
+          "url": "https://github.com/y1-community/y2linux-vpod-mirror/releases/download/0.9.0/rom_y2-windows-legacy.zip",
+          "fallback_url": "https://github.com/ryan-specter/y2linux-vpod-mirror/releases/download/0.9.0/rom_y2-windows-legacy.zip"
+        },
+        {
+          "name": "rom_y2-linux.zip",
+          "source_asset": "rom_y2.zip",
+          "platform": "linux",
+          "model": "Y2",
+          "type": "Stock",
+          "size": 699040024,
+          "sha256": "e77510e846d8412cf41a4179348a19b621ab20e3b773fe0e86b1b03d555bde21",
+          "url": "https://github.com/y1-community/y2linux-vpod-mirror/releases/download/0.9.0/rom_y2-linux.zip",
+          "fallback_url": "https://github.com/ryan-specter/y2linux-vpod-mirror/releases/download/0.9.0/rom_y2-linux.zip"
+        },
+        {
+          "name": "rom_y2-linux-arm64.zip",
+          "source_asset": "rom_y2.zip",
+          "platform": "linux-arm64",
+          "model": "Y2",
+          "type": "Stock",
+          "size": 523943094,
+          "sha256": "b0b881c8dbd51597ff4ec04027ea19bcd40f5a4799448f4b76c96130922e36db",
+          "url": "https://github.com/y1-community/y2linux-vpod-mirror/releases/download/0.9.0/rom_y2-linux-arm64.zip",
+          "fallback_url": "https://github.com/ryan-specter/y2linux-vpod-mirror/releases/download/0.9.0/rom_y2-linux-arm64.zip"
+        },
+        {
+          "name": "rom_y2-linux-legacy.zip",
+          "source_asset": "rom_y2.zip",
+          "platform": "linux-legacy",
+          "model": "Y2",
+          "type": "Stock",
+          "size": 470610113,
+          "sha256": "15d8f479191f744826fe2f1c036b318bcb1e1fdce1cac91a0833eeaca9e13dd4",
+          "url": "https://github.com/y1-community/y2linux-vpod-mirror/releases/download/0.9.0/rom_y2-linux-legacy.zip",
+          "fallback_url": "https://github.com/ryan-specter/y2linux-vpod-mirror/releases/download/0.9.0/rom_y2-linux-legacy.zip"
+        },
+        {
+          "name": "rom_y2-macos.zip",
+          "source_asset": "rom_y2.zip",
+          "platform": "macos",
+          "model": "Y2",
+          "type": "Stock",
+          "size": 506612564,
+          "sha256": "9f110b110b1cb89e237fe6c347b528a3fa20d7193f89223f01826cbaabbebe46",
+          "url": "https://github.com/y1-community/y2linux-vpod-mirror/releases/download/0.9.0/rom_y2-macos.zip",
+          "fallback_url": "https://github.com/ryan-specter/y2linux-vpod-mirror/releases/download/0.9.0/rom_y2-macos.zip"
+        }
+      ],
+      "original_assets": [
+        "rom_y2.zip",
+        "SHA256SUMS"
+      ],
+      "stats_url": "https://github.com/y1-community/y2linux-vpod-mirror/releases/download/0.9.0/stats.txt"
+    },
+    {
       "tag": "0.5.5",
       "title": "Portable Flashing Package: RepriseOS 0.5.5 in vPod - Development Build",
       "source_title": "RepriseOS 0.5.5 in vPod - Development Build",
@@ -84,7 +167,7 @@
           "model": "Y2",
           "type": "Stock",
           "size": 1721770651,
-          "sha256": "55bccb80045c8e21eda87ce737ab1922d46e5a62d942a43a735feabae19a395a",
+          "sha256": "2c2fdc23ab04ece773a85ed1c882a248e96ed94176bc5a7a63fcfe70892a33e8",
           "url": "https://github.com/y1-community/y2linux-vpod-mirror/releases/download/0.5.5/rom_y2-windows.zip",
           "fallback_url": "https://github.com/ryan-specter/y2linux-vpod-mirror/releases/download/0.5.5/rom_y2-windows.zip"
         },
@@ -95,7 +178,7 @@
           "model": "Y2",
           "type": "Stock",
           "size": 1606863689,
-          "sha256": "78cfebc8db9ec3ba902e483705599177685b578bafd5399e374c56163a646d7e",
+          "sha256": "8e63dcb5dceba28ffb30a262355d6c3586256b46fcfcd4a61011b68b6e0105e9",
           "url": "https://github.com/y1-community/y2linux-vpod-mirror/releases/download/0.5.5/rom_y2-windows-legacy.zip",
           "fallback_url": "https://github.com/ryan-specter/y2linux-vpod-mirror/releases/download/0.5.5/rom_y2-windows-legacy.zip"
         },
@@ -106,7 +189,7 @@
           "model": "Y2",
           "type": "Stock",
           "size": 1833707889,
-          "sha256": "b57669a9fc86302b02410713212fa863ec84514401d1f044a3f319132239463a",
+          "sha256": "67b843e6989dd5bc1e8beea3caa4acdb5e13a7b75f0390a823c39e959c82fe74",
           "url": "https://github.com/y1-community/y2linux-vpod-mirror/releases/download/0.5.5/rom_y2-linux.zip",
           "fallback_url": "https://github.com/ryan-specter/y2linux-vpod-mirror/releases/download/0.5.5/rom_y2-linux.zip"
         },
@@ -117,7 +200,7 @@
           "model": "Y2",
           "type": "Stock",
           "size": 1658610959,
-          "sha256": "e183c251bb519a6cf4bc40a93300c06c69382c06fee95cc10cc8cc0db2ab6e52",
+          "sha256": "09e1194da1263640124434b075a09b3292290836d2bee7b119181bb2822840e3",
           "url": "https://github.com/y1-community/y2linux-vpod-mirror/releases/download/0.5.5/rom_y2-linux-arm64.zip",
           "fallback_url": "https://github.com/ryan-specter/y2linux-vpod-mirror/releases/download/0.5.5/rom_y2-linux-arm64.zip"
         },
@@ -128,7 +211,7 @@
           "model": "Y2",
           "type": "Stock",
           "size": 1605277972,
-          "sha256": "5c61d75f442d9016e7deb466d3ebac3696ed246a98f9cbea23b2cd09c9c531bd",
+          "sha256": "e0e07acaaa8f3e0117d210fe55e4785b6da5e2fbe34be692d7e8d3e64eb63ad4",
           "url": "https://github.com/y1-community/y2linux-vpod-mirror/releases/download/0.5.5/rom_y2-linux-legacy.zip",
           "fallback_url": "https://github.com/ryan-specter/y2linux-vpod-mirror/releases/download/0.5.5/rom_y2-linux-legacy.zip"
         },
@@ -139,7 +222,7 @@
           "model": "Y2",
           "type": "Stock",
           "size": 1641280463,
-          "sha256": "602b3d086452acf3820a91da5b4a9a2f67a0b29c100aa16019617822b6f1d195",
+          "sha256": "039403e497aa144bc8c3ee80daa7d9e27365d826e2e8776468ea1dada27ff5b9",
           "url": "https://github.com/y1-community/y2linux-vpod-mirror/releases/download/0.5.5/rom_y2-macos.zip",
           "fallback_url": "https://github.com/ryan-specter/y2linux-vpod-mirror/releases/download/0.5.5/rom_y2-macos.zip"
         }
