@@ -92,9 +92,9 @@
       ]
     },
     {
-      "id": "iridium-credits-help",
-      "name": "Iridium Credits + Help",
-      "description": "Get Help on Discord, report issues and read the Iridium and vPod credits. Works on iPod Classic and the Y2.",
+      "id": "fm-radio",
+      "name": "Radio",
+      "description": "Add the Radio row to the main menu and open Iridium FM Radio in Alt mode when headphones are plugged in.",
       "author": "Ryan Specter",
       "repository": "https://github.com/ryan-specter/y2linux-vpod",
       "releases": [
@@ -106,9 +106,31 @@
           "prerelease": false,
           "changelog": "Current vPod and Iridium build.",
           "package": {
+            "url": "fm-radio.rvx",
+            "sha256": "92aa60f7209103ae995de3fb1648e6cef59bde3f21c3512baf70eaacaee2cced",
+            "size": 8892
+          }
+        }
+      ]
+    },
+    {
+      "id": "iridium-credits-help",
+      "name": "Help & Credits",
+      "description": "Get Help on Discord, report issues and read the credits and donors, on About-style pages. Works on iPod Classic and the Y2.",
+      "author": "Ryan Specter",
+      "repository": "https://github.com/ryan-specter/y2linux-vpod",
+      "releases": [
+        {
+          "version": "0.2.0",
+          "api": "2.12",
+          "firmware_id": "660eb6ff",
+          "requires": [],
+          "prerelease": false,
+          "changelog": "Current vPod and Iridium build.",
+          "package": {
             "url": "iridium-credits-help.rvx",
-            "sha256": "95c908acb05fc2f098eb0609de224f17b0cd7f4396356147e8a67ea07225109d",
-            "size": 9048
+            "sha256": "e1a4dedd5a5b04fddb250a4d22a30828c8adec1a398566cebca4833432e17f07",
+            "size": 9828
           }
         }
       ]

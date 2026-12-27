@@ -1273,7 +1273,7 @@ enum tool_id { TOOL_WIFI, TOOL_BLUETOOTH, TOOL_WIRELESS, TOOL_USB, TOOL_YOUTUBE,
                TOOL_THEME, TOOL_SSH_TOGGLE,
                TOOL_SSH_USB, TOOL_WIFI_GUEST, TOOL_KEEP_AWAKE,
                TOOL_VNC, TOOL_VNC_MODE, TOOL_VNC_SHOW, TOOL_DESKTOP_PASSWORD,
-               TOOL_RB_USB, TOOL_REPAIR, TOOL_ABOUT, TOOL_POWER, TOOL_IPSW, TOOL_STORAGE, TOOL_LIBRARY,
+               TOOL_REPAIR, TOOL_ABOUT, TOOL_POWER, TOOL_IPSW, TOOL_STORAGE, TOOL_LIBRARY,
                TOOL_FIREFOX, TOOL_PKG_BROWSE, TOOL_PKG_SEARCH, TOOL_PKG_INSTALLED,
                TOOL_PKG_UPDATE, TOOL_PKG_UPGRADE, TOOL_TWEAKS_INSTALL, TOOL_TWEAKS_APPLY,
                TOOL_SETUP_RESET, TOOL_NAME, TOOL_LABEL, TOOL_RAM, TOOL_RESET, TOOL_IRIDIUM_UPDATE,
@@ -1586,8 +1586,8 @@ static const char *rockbox_fork(int i)
 /* The Rockbox slot. A player can carry several Rockbox builds, but its menu
  * shows one: the build whose id is in ROCKBOX_SLOT_FILE ("podbox"; "stock" is
  * the build without an id). Set-up asks for it, Settings > Rockbox Build
- * changes it. Each build keeps its files in a folder of its own on the drive
- * (/.rockbox-<id>), so a change touches no music, playlist or photo. */
+ * changes it. Every build uses the drive's one /.rockbox folder, switched from
+ * its internal template at /data/podium/rb/<id>/.rockbox on start. */
 #define ROCKBOX_SLOT_FILE "/data/podium/rb-build"
 
 /* 1 when this player opens on the full menu instead of one firmware. */
@@ -1750,16 +1750,7 @@ static void menu_build(struct menu *m, int id)
          * and onboarding follow as for a new card. */
         if (access(SPLIT_TOOL, X_OK) == 0 && access("/usr/sbin/mkfs.exfat", X_OK) == 0)
             menu_add(m, "Erase microSD Card", NULL, ROW_TOOL, TOOL_CARD_RESET);
-        if (access("/usr/bin/iridium-rbroot", X_OK) == 0 && experience_allows("rockbox")) {
-            char rbpref[24] = "default";
-            FILE *rf = fopen(IRIDIUM_STATE "/rb-usb-fork", "re");
-            if (rf) {
-                if (fgets(rbpref, sizeof(rbpref), rf))
-                    rbpref[strcspn(rbpref, "\r\n \t")] = 0;
-                fclose(rf);
-            }
-            menu_add(m, "Rockbox folder on USB", rbpref[0] ? rbpref : "default", ROW_TOOL, TOOL_RB_USB);
-        }
+        /* One .rockbox folder means there is no fork to choose for USB. */
     } else if (id == SCREEN_SETUP) {
         /* Initial installation after Menu+Select held for 12 s: the guest is
          * stopped, so the drive can be reset and the latest builds installed. */
@@ -2404,13 +2395,15 @@ static int key_press(struct inputs *in, int timeout_ms)
         key_q_head = (key_q_head + 1) % 64;
         key_q_count--;
         if (ir_pwr_locked()) {
-            ir_pwr_host_activity();
+            if (key == KEY_ENTER)
+                ir_pwr_host_activity();     /* Select wakes a locked page */
             return 0;
         }
         return ir_pwr_host_activity() ? 0 : key;    /* a dark page only lights up */
     }
     if (ir_wheel_finger_get() != finger_before) {
-        ir_pwr_host_activity();
+        if (!ir_pwr_locked())
+            ir_pwr_host_activity();         /* a locked wheel does not wake */
         return 0;
     }
     if ((conduit_wheel_pad_live || ir_wheel_finger_get()) && timeout_ms > 50)
@@ -2488,8 +2481,9 @@ static int key_press(struct inputs *in, int timeout_ms)
                 take = 1;
             if (!take)
                 continue;
-            /* Power is Hold in every Iridium screen, and a locked screen
-             * swallows every other key. Both wake a dark panel first. */
+            /* Power is Hold in every Iridium screen. Dark, Power only wakes;
+             * lit, it locks or unlocks. A locked page wakes on Select, as the
+             * locked Classic does, and swallows every other key. */
             if (e->code == KEY_POWER) {
                 if (e->value == 1) {
                     ir_pwr_host_power_press();
@@ -2498,7 +2492,8 @@ static int key_press(struct inputs *in, int timeout_ms)
                 continue;
             }
             if (ir_pwr_locked()) {
-                ir_pwr_host_activity();
+                if (e->code == KEY_ENTER && e->value == 1)
+                    ir_pwr_host_activity();
                 if (e->value == 1)
                     return 0;
                 continue;
@@ -3027,7 +3022,7 @@ static int text_entry_ex(struct panel *p, struct inputs *in, const char *title, 
     for (;;) {
         struct ir_canvas c = ui_canvas();
         long long now = now_ms();
-        ir_entry_screen(&c, title, hint, &e, secret, strncmp(title, "Search", 6) == 0, now);
+        ir_entry_screen(&c, title, title, hint, &e, secret, strncmp(title, "Search", 6) == 0, now);
         ui_present(p);
 
         int key = key_press(in, IR_ENTRY_WAIT(now));
@@ -4232,60 +4227,6 @@ static void about_page(struct panel *p, struct inputs *in, int page)
     }
 }
 
-/* Choose which Rockbox fork a computer sees at /.rockbox in USB disk mode. */
-static void rb_usb_page(struct panel *p, struct inputs *in)
-{
-    char list_out[512] = "", cur[48] = "default";
-    FILE *rf = fopen(IRIDIUM_STATE "/rb-usb-fork", "re");
-    if (rf) {
-        if (fgets(cur, sizeof(cur), rf)) cur[strcspn(cur, "\r\n \t")] = 0;
-        fclose(rf);
-    }
-    run_capture("dev=$(/usr/bin/podium-drive path 2>/dev/null) && [ -n \"$dev\" ] && /usr/bin/iridium-rbroot list \"$dev\" 2>/dev/null",
-                list_out, sizeof(list_out));
-
-    struct menu m = {0};
-    memset(&m, 0, sizeof(m));
-    m.title = "Rockbox USB fork";
-    menu_add(&m, "default", strcmp(cur, "default") == 0 ? "Active" : NULL, ROW_TOOL, 0);
-    for (int i = 0; i < N_SYSTEMS; i++) {
-        if (!strncmp(SYSTEMS[i].mode, "rockbox:", 8)) {
-            const char *id = SYSTEMS[i].mode + 8;
-            menu_add(&m, id, strcmp(cur, id) == 0 ? "Active" : NULL, ROW_TOOL, 0);
-        }
-    }
-    for (char *lp = list_out; lp && *lp; ) {
-        char *nl = strchr(lp, '\n');
-        if (nl) *nl++ = 0;
-        lp[strcspn(lp, "\r\t ")] = 0;
-        if (lp[0] && strcmp(lp, "default") != 0) {
-            int seen = 0;
-            for (int i = 0; i < m.n; i++)
-                if (strcmp(m.rows[i].label, lp) == 0) seen = 1;
-            if (!seen) menu_add(&m, lp, strcmp(cur, lp) == 0 ? "Active" : NULL, ROW_TOOL, 0);
-        }
-        lp = nl;
-    }
-
-    int sel = 0;
-    for (;;) {
-        menu_render(p, &m, sel, -1, 0);
-        int key = key_press(in, 1000);
-        if (key < 0 || key == KEY_BACK) return;
-        if (key == KEY_UP || key == KEY_PAGEUP) sel = menu_step(&m, sel, -1);
-        else if (key == KEY_DOWN || key == KEY_PAGEDOWN) sel = menu_step(&m, sel, 1);
-        else if (key == KEY_ENTER) {
-            char cmd[128], res[256];
-            snprintf(cmd, sizeof(cmd), "/usr/bin/iridium-rbroot pref '%s' 2>&1", m.rows[sel].label);
-            run_capture(cmd, res, sizeof(res));
-            snprintf(res, sizeof(res), "USB disk mode will show '%s' at /.rockbox.", m.rows[sel].label);
-            message_render(p, IR_SYM_INFO, "Rockbox USB fork", res);
-            page_wait(in);
-            return;
-        }
-    }
-}
-
 /* Read the inserted microSD card's CID for Screen Lock mirror reconciliation. */
 static void conduit_card_cid(char *cid, size_t sz)
 {
@@ -4830,6 +4771,7 @@ static int extras_catalog_page(struct panel *p, struct inputs *in, const char *k
         profile_save_guest();
         char done[240];
         snprintf(done, sizeof done, "%s%s\n\n%s", label, remove ? " removed" : " installed",
+                 remove ? "It was removed from your iPod." :
                  !strcmp(kind, "extension") ? "Start RepriseOS to use it." :
                  !strcmp(kind, "app") ? "Start RepriseOS to open it." : "Start RepriseOS to play it.");
         /* Completion toolbar, in the same dialog as the OS screens: RepriseOS
@@ -6948,8 +6890,6 @@ go_back:
                     vnc_page(p, in);
                 else if (r->arg == TOOL_DESKTOP_PASSWORD)
                     desktop_password_page(p, in);
-                else if (r->arg == TOOL_RB_USB)
-                    rb_usb_page(p, in);
                 else if (r->arg == TOOL_FORMAT_WIN)
                     format_page(p, in, 0);
                 else if (r->arg == TOOL_FORMAT_MAC)
@@ -7027,8 +6967,7 @@ go_back:
                     page_wait(in);
                 }
                 if (r->arg == TOOL_NAME || r->arg == TOOL_LABEL ||
-                    r->arg == TOOL_THEME ||
-                    r->arg == TOOL_RB_USB)
+                    r->arg == TOOL_THEME)
                     profile_save_host();
                 menu_build(&m, screen);    /* values may have changed */
                 sel = at;
@@ -7390,7 +7329,7 @@ int main(void)
      * pass under the iPod's own start-up screen. */
     if (panel.fd >= 0 && ui_open(&panel) == 0) {
         /* Full keeps the Iridium wordmark; a one-firmware package shows Apple. */
-        ir_boot_screen_brand(ui.back, "Starting Iridium", xp_single[0] != '\0');
+        ir_boot_screen_brand(ui.back, "Starting Iridium + vPod", xp_single[0] != '\0');
         ui_present(&panel);
     }
 
