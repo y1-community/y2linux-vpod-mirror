@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "generated_at": "2026-12-27T13:35:11Z",
+  "generated_at": "2026-12-27T14:38:26Z",
   "source_repo": "ryan-specter/y2linux-vpod",
   "source_fallback_repo": "",
   "mirror_repo": "y1-community/y2linux-vpod-mirror",
@@ -75,7 +75,7 @@
       "source_fallback_url": "",
       "published_at": "2026-12-24T03:40:22Z",
       "prerelease": false,
-      "source_notes": "Preview development build. Not a finished release.\n\nIridium Full for the Innioasis Y2: the master build with Iridium, vPod, all firmware choices and the Linux desktop. For power users and people who want to tinker with Linux on a Y2. If you simply want one iPod classic firmware, choose that firmware in Innioasis Updater instead.\n\nInstall:\n\n- In Innioasis Updater CE, choose Iridium (dev) for Y2 and click Install. These Updater CE entries are coming soon.\n\n- Or download rom_y2.zip from this release and use it with Innioasis Updater, SP Flash Tool (Download Only), or mtkclient.\n\n- Back up your card and music first. Flashing erases the player. A new microSD card is set up as FAT32.\n\nWhat changed in this build (r9, 27 December 2026):\n\n- Better Keyboard 1.0.2 is submitted to the RepriseOS extensions catalog (PR #204, https://github.com/RepriseOS/extensions/pull/204). Its on-screen description now ends with \"Menu closes the keyboard\", and its catalog listing explains that Better Keyboard adds the missing numbers and symbols to the keyboard used for Music search on iPod classic, making it faster than ever to find Toots and the Maytals' \"54-46 Was My Number\". The v1.0.2 release carries better-keyboard.rvx.\n\n- Iridium Credits + Help: Credits and Report a Bug are merged into one About-style extension. Page one is Get Help with the Discord QR code, page two is Report Issues with the GitHub issue tracker QR code, and page three is Credits. It sits next to About, can be uninstalled, has no Y2 dependency and runs on iPod Classic. It is in the default guest set used by Iridium, onboarding and the ROM images, and in our own extension catalog; old credits and report-bug files retire on update.\n\n- Get More 0.6.0: RepriseOS Apps and Games show a Get More row that opens the Get More confirmation screen through extension-manager, without editing the third-party extension files. Apps can be uninstalled from Get More, and extensions can be removed except extension-manager and folder-sync, which Get More needs. The static Extras row is kept only as the fallback when the Homebrew Apps list is absent.\n\n- Keyboard input: Iridium YouTube grabs its own input nodes, and the Iridium menus and radio ignore accessory and AVRCP nodes, so Next (space) and Play (change character set) no longer send track-skip or playback commands while typing. Next and Previous also map to Right and Left for the vPod guest keyboard.\n\n- Search screens: our Wi-Fi and YouTube Music extensions and Iridium's own search and name fields share the ABC/123/sign character sets, space, delete, Done and Menu behaviour.\n\n- Y2 integration remains in every image: the video decoder helper is staged at /data/podium/bin/podium-video, Voice Memos records through the Y2 microphone accessory, and Iridium Radio uses the Y2 FM hardware.\n\n- The Classic guest set carries 22 RepriseOS extensions, including iridium-credits-help 0.1.0 and extension-manager 0.6.0; our own catalog carries 10 extensions and 7 Rockbox add-ons.\n\n- Known gap: the keyboard letter/sign/number flicker is still present in this build; no rendering fix was made. Code inspection points at the 240p GUIs presenting into the single /dev/fb0 scanout buffer while redrawing the keyboard strip. This needs a device capture to prove and fix.\n\nEarlier changes (24 December 2026 build):\n\n- Iridium Full again ships the full selector. This rebuild stages RepriseOS, Rockbox 6G, PodBox, RockPod, iPod Classic and the Linux desktop from the first-install zip, so the Rockbox builds are offered and start from the selector again.\n\n- Restored the video decoder helper at /data/podium/bin/podium-video in every first-install image. The iPod Videos menu now decodes movies to proper frames instead of green corrupted pixels. The helper reports the film's audio rate: 48 kHz movie sound plays through the guest and the output returns to 44.1 kHz for music. The builder now refuses to make a guest image without the helper.\n\n- Onboarding, erase and reset default to FAT32. The Developer erase row is now simply Erase. HFS+ stays experimental as Erase as HFS+ under Settings > Developer.\n\n- Normal setup boots the prepared guest. If starting the guest fails, the ready page reads \"Your iPod is ready\" then \"Click start to begin, then connect to your computer to add music, videos, photos, games (or whatever you like)\", with a Start button.\n\n- Our own RepriseOS extensions are published in repriseOS-extensions/packages/ in ryan-specter/y2linux-vpod and embedded in every image at /data/podium/own-extensions/. The player merges this catalog over the official RepriseOS catalog, so own ids win and offline use still works.\n\n- Own extensions can carry Linux files in a linux tar.gz payload. YouTube Music does this. The files stage with the extension, apply with backups, restore after a rootfs update, and restore on removal.\n\n- Added Update Extensions to RepriseOS Get More..., Iridium Get More and Quick Menu Get More. It updates all installed RepriseOS/Iridium/vPod extensions and our Rockbox add-ons. Rockbox add-ons go into every .rockbox and .rockbox-* profile, so they work on any Rockbox fork.\n\n- Official RepriseOS extensions, homebrew apps and games come from the same catalogs as the RepriseOS Installer desktop app. Click-wheel game zips come from ryan-specter/y2linux-vpod with the y1-community mirror as fallback.\n\n- All six first-install flavours carry the same host tools, runner, extensions, own packages/Linux payloads, Rockbox add-ons and HFS+ fixes. Only the curated firmware differs.\n\n- Extras (extension-manager) is version 0.6.0 and shows Update Extensions as its fifth category row. The bridge job for it is op 40.\n\nChecks: built from the r9 tree with --iridium-revision 9 (update sequence 22909). Every zip passed unzip -tq and the builder's byte-level boot-image check (BOOTIMG and RECOVERY verified). Host checks passed: test-get-more-menu.sh, test-own-extensions.sh, test-iridium-install.sh, tools/classic-inputs (34 files), the charset-shift test, tools/build-poc.sh, the RVX builds and extension packaging. No Colima emulator run was made for this build. Built and checked on a computer. Not tested on a Y2: this build has not been flashed or started there. Try first on the Y2: the Get More row in Apps and Games, Iridium Credits + Help next to About, typing a space in Iridium YouTube search without the music skipping, and Better Keyboard 1.0.2. SHA-256: 6e4b38797b002765b00f939c42e303249b7142d52dce1694e4ffa9b48115143b. The same value is in SHA256SUMS.",
+      "source_notes": "Preview development build. Not a finished release.\n\nIridium Full for the Innioasis Y2: the master build with Iridium, vPod, all firmware choices and the Linux desktop. For power users and people who want to tinker with Linux on a Y2. If you simply want one iPod classic firmware, choose that firmware in Innioasis Updater instead.\n\nInstall:\n\n- In Innioasis Updater CE, choose Iridium (dev) for Y2 and click Install. These Updater CE entries are coming soon.\n\n- Or download rom_y2.zip from this release and use it with Innioasis Updater, SP Flash Tool (Download Only), or mtkclient.\n\n- Back up your card and music first. Flashing erases the player. A new microSD card is set up as FAT32.\n\nWhat changed in this build (r10, 27 December 2026):\n\n- Help & Credits 0.2.0: the merged Credits/Help screen is renamed Help & Credits and rebuilt to look like the iPod Classic About screen. It uses the stock About background and band (page name on the left, \"1 of 3\" on the right) and three About-style page dots. Page one is Get Help with the Discord QR code, page two is Report Issues with the GitHub issue tracker QR code, and page three is Credits and donors. Next and Previous slide between pages with the same 8-step quadratic ease-out slide as About; Center and Play go forward; the wheel only scrolls the Credits page and never changes pages. A line on both QR pages reads \"2 QR codes and Credits: Next / Previous\" so it is clear there is a second QR code and a donors page. The Settings row is Help & Credits, next to About; it works on a real iPod Classic and makes no Y2 call.\n\n- Folder Sync is no longer seeded or forced: YouTube Music does not need it, so the default Classic guest set (now 21 extensions) and iridium-extension-catalog defaults no longer add Folder Sync. A copy of the old Folder Sync 0.1.7 default is removed once on sync, extension install and OTA update; an owner who installs Folder Sync later from Get More keeps it. Our own extensions (Better Keyboard, Wi-Fi, Bluetooth, Voice Memos, YouTube Music, Help & Credits, Update RepriseOS, Power Off, Get More) stay in the default set and are credited to Ryan Specter.\n\n- Removing a game now confirms that it was removed from the iPod; it no longer says \"Start RepriseOS to play it\". Install and update completion messages are unchanged.\n\n- Hold and backlight: a locked wheel touch and every locked key other than Select now keep the panel dark in the guest and in the Iridium menus, radio and YouTube screens. Select wakes a dark locked screen and is swallowed (no action and no extra Select presses); Power wakes a dark screen without changing the lock, and the next Power press on a lit screen unlocks it (the following press locks again). Unlocked wheel and keys still wake and act. The padlock overlay is unchanged.\n\n- Charging screen: analysis of the retail OSOS 2.0.5 and RepriseOS frame captures confirms the 5-frame charging cycle already in the build: three partial caps, a full battery and an empty battery, at 571 ms per frame. Frames 17 to 21 of the capture cycle in that order (green fill grows across x = 114, 162, 205 and 228, then clears) and match the rendered stages. No animation step is missing in the offline charger or the LOGO slots.\n\n- Known gaps in this build: the pre-boot/power UI work asked for today is not included yet: the Iridium start screen does not use the RepriseOS circling-arrows syncing screen, boot task screens still show the logo, the charger connect hint still uses the critical bitmap, the \"Connect to Power\" flash when a charger is plugged in is not fixed, and the low-power clock-only state is not added. The keyboard flicker gap from r9 also remains.\n\nEarlier changes (24 December 2026 build):\n\n- Iridium Full again ships the full selector. This rebuild stages RepriseOS, Rockbox 6G, PodBox, RockPod, iPod Classic and the Linux desktop from the first-install zip, so the Rockbox builds are offered and start from the selector again.\n\n- Restored the video decoder helper at /data/podium/bin/podium-video in every first-install image. The iPod Videos menu now decodes movies to proper frames instead of green corrupted pixels. The helper reports the film's audio rate: 48 kHz movie sound plays through the guest and the output returns to 44.1 kHz for music. The builder now refuses to make a guest image without the helper.\n\n- Onboarding, erase and reset default to FAT32. The Developer erase row is now simply Erase. HFS+ stays experimental as Erase as HFS+ under Settings > Developer.\n\n- Normal setup boots the prepared guest. If starting the guest fails, the ready page reads \"Your iPod is ready\" then \"Click start to begin, then connect to your computer to add music, videos, photos, games (or whatever you like)\", with a Start button.\n\n- Our own RepriseOS extensions are published in repriseOS-extensions/packages/ in ryan-specter/y2linux-vpod and embedded in every image at /data/podium/own-extensions/. The player merges this catalog over the official RepriseOS catalog, so own ids win and offline use still works.\n\n- Own extensions can carry Linux files in a linux tar.gz payload. YouTube Music does this. The files stage with the extension, apply with backups, restore after a rootfs update, and restore on removal.\n\n- Added Update Extensions to RepriseOS Get More..., Iridium Get More and Quick Menu Get More. It updates all installed RepriseOS/Iridium/vPod extensions and our Rockbox add-ons. Rockbox add-ons go into every .rockbox and .rockbox-* profile, so they work on any Rockbox fork.\n\n- Official RepriseOS extensions, homebrew apps and games come from the same catalogs as the RepriseOS Installer desktop app. Click-wheel game zips come from ryan-specter/y2linux-vpod with the y1-community mirror as fallback.\n\n- All six first-install flavours carry the same host tools, runner, extensions, own packages/Linux payloads, Rockbox add-ons and HFS+ fixes. Only the curated firmware differs.\n\n- Extras (extension-manager) is version 0.6.0 and shows Update Extensions as its fifth category row. The bridge job for it is op 40.\n\nChecks: built from the r10 tree with --iridium-revision 10 (update sequence 22910). Every zip passed unzip -tq and the builder's byte-level boot-image check (BOOTIMG and RECOVERY verified). Host checks passed: test-extension-catalog.sh, test-own-extensions.sh, test-iridium-install.sh, test-iridium-reprise-update.py, test-y2-host.sh, test-charge-boot.py, test-power.sh, tools/classic-inputs (33 files), tools/build-poc.sh, the RVX build and extension packaging. No Colima emulator run was made for this build. Built and checked on a computer. Not tested on a Y2: this build has not been flashed or started there. Try first on the Y2: Help & Credits next to About (Next/Previous slides, wheel scrolls Credits), Folder Sync gone after sync, the remove-game message, and locked wheel/Select/Power backlight behaviour. SHA-256: 95958f17bb55cb865579cb0ff589d50cf3cba715e4989d8897c867ed008f1793. The same value is in SHA256SUMS.",
       "assets": [
         {
           "name": "rom_y2-windows.zip",
@@ -83,8 +83,8 @@
           "platform": "windows",
           "model": "Y2",
           "type": "Stock",
-          "size": 587123782,
-          "sha256": "47ca889d0ec3bf9e5b79b6cc2242f2ba3079375376db8eaca319a36d5bd03d13",
+          "size": 587051431,
+          "sha256": "ac4a267ffe9e333cbb31b3a483452c3bacb697ce847ff8329e62bf2761e02405",
           "url": "https://github.com/y1-community/y2linux-vpod-mirror/releases/download/0.9.0/rom_y2-windows.zip",
           "fallback_url": "https://github.com/ryan-specter/y2linux-vpod-mirror/releases/download/0.9.0/rom_y2-windows.zip"
         },
@@ -94,8 +94,8 @@
           "platform": "windows-legacy",
           "model": "Y2",
           "type": "Stock",
-          "size": 472216826,
-          "sha256": "3c625a9da5f69e6c12c2a8e0a1421ffbd30199674a1ae73de28b474bd2b0362a",
+          "size": 472144475,
+          "sha256": "1dbf1db35739fc3344880cfafe32528c2846671e0a6bbcbf2be36cb8dfe49235",
           "url": "https://github.com/y1-community/y2linux-vpod-mirror/releases/download/0.9.0/rom_y2-windows-legacy.zip",
           "fallback_url": "https://github.com/ryan-specter/y2linux-vpod-mirror/releases/download/0.9.0/rom_y2-windows-legacy.zip"
         },
@@ -105,8 +105,8 @@
           "platform": "linux",
           "model": "Y2",
           "type": "Stock",
-          "size": 699061020,
-          "sha256": "efb7c91115e935a0db3b641985b2f8fced3d0bc625d9e3776158b4d5865976bd",
+          "size": 698988669,
+          "sha256": "4a8193077f5d648ccde30bac564543bd7a5404013167e360c140b641a6366401",
           "url": "https://github.com/y1-community/y2linux-vpod-mirror/releases/download/0.9.0/rom_y2-linux.zip",
           "fallback_url": "https://github.com/ryan-specter/y2linux-vpod-mirror/releases/download/0.9.0/rom_y2-linux.zip"
         },
@@ -116,8 +116,8 @@
           "platform": "linux-arm64",
           "model": "Y2",
           "type": "Stock",
-          "size": 523964090,
-          "sha256": "ba6f5ff7d5498012fab78b109e5326aa73373cf7762f7a79581cbabc8d9dbe94",
+          "size": 523891739,
+          "sha256": "a7ba1774b18657e9748e8237575e370ae4ac3eb79d901f4ec8f8de8bf9262934",
           "url": "https://github.com/y1-community/y2linux-vpod-mirror/releases/download/0.9.0/rom_y2-linux-arm64.zip",
           "fallback_url": "https://github.com/ryan-specter/y2linux-vpod-mirror/releases/download/0.9.0/rom_y2-linux-arm64.zip"
         },
@@ -127,8 +127,8 @@
           "platform": "linux-legacy",
           "model": "Y2",
           "type": "Stock",
-          "size": 470631109,
-          "sha256": "3c1b0fae3b162d735866c1d3603e39bc2c9a6a31c4170775552bbd8d823290f5",
+          "size": 470558758,
+          "sha256": "d39f9888d9332a6846a1b4e884088f9a7f4de1c4a7ded693332f7e5e510074fc",
           "url": "https://github.com/y1-community/y2linux-vpod-mirror/releases/download/0.9.0/rom_y2-linux-legacy.zip",
           "fallback_url": "https://github.com/ryan-specter/y2linux-vpod-mirror/releases/download/0.9.0/rom_y2-linux-legacy.zip"
         },
@@ -138,8 +138,8 @@
           "platform": "macos",
           "model": "Y2",
           "type": "Stock",
-          "size": 506633560,
-          "sha256": "d557c4e4d44e40ceeb646863f18ee9abce29a3a693d12519d0ea04c20b10a3ac",
+          "size": 506561209,
+          "sha256": "e80f25bb4783c83e416cfcf195e3197f13910c8f1cf936eff55219a421c90bf7",
           "url": "https://github.com/y1-community/y2linux-vpod-mirror/releases/download/0.9.0/rom_y2-macos.zip",
           "fallback_url": "https://github.com/ryan-specter/y2linux-vpod-mirror/releases/download/0.9.0/rom_y2-macos.zip"
         }
@@ -167,7 +167,7 @@
           "model": "Y2",
           "type": "Stock",
           "size": 1721770651,
-          "sha256": "c887a99928f53455a792c1c223cda1bbf8abeff3fe2823318243b535fac6bd5e",
+          "sha256": "a139e8540adc4ff0fa3993f8d844f751855525fdc63edbbff8e9c9a75973b1c6",
           "url": "https://github.com/y1-community/y2linux-vpod-mirror/releases/download/0.5.5/rom_y2-windows.zip",
           "fallback_url": "https://github.com/ryan-specter/y2linux-vpod-mirror/releases/download/0.5.5/rom_y2-windows.zip"
         },
@@ -178,7 +178,7 @@
           "model": "Y2",
           "type": "Stock",
           "size": 1606863689,
-          "sha256": "99fd0578534e1e18bfd153b3162ae17f00fde139619ec7c157d16795adda5283",
+          "sha256": "fdb4c3b4fdf64d404b2298da87f4e48f0e383b1991a45166d97e867920175968",
           "url": "https://github.com/y1-community/y2linux-vpod-mirror/releases/download/0.5.5/rom_y2-windows-legacy.zip",
           "fallback_url": "https://github.com/ryan-specter/y2linux-vpod-mirror/releases/download/0.5.5/rom_y2-windows-legacy.zip"
         },
@@ -189,7 +189,7 @@
           "model": "Y2",
           "type": "Stock",
           "size": 1833707889,
-          "sha256": "63e840f9c4787434a12e7a3d9460f70bdbacd55b7bb0e421ff4056f9582ef744",
+          "sha256": "b1a82b6d540568f9fbc7bc2f7e39b372023635269b3ac1502d015e589001e475",
           "url": "https://github.com/y1-community/y2linux-vpod-mirror/releases/download/0.5.5/rom_y2-linux.zip",
           "fallback_url": "https://github.com/ryan-specter/y2linux-vpod-mirror/releases/download/0.5.5/rom_y2-linux.zip"
         },
@@ -200,7 +200,7 @@
           "model": "Y2",
           "type": "Stock",
           "size": 1658610959,
-          "sha256": "7140b2e53369cf73a80d108eb8a45aa983dfc0b6d1e4db90a92ff2c7e377abe0",
+          "sha256": "1328dcff1f7cb328cf6f788b2f31598143e4e2938ea1af991a11ea52260b6e3f",
           "url": "https://github.com/y1-community/y2linux-vpod-mirror/releases/download/0.5.5/rom_y2-linux-arm64.zip",
           "fallback_url": "https://github.com/ryan-specter/y2linux-vpod-mirror/releases/download/0.5.5/rom_y2-linux-arm64.zip"
         },
@@ -211,7 +211,7 @@
           "model": "Y2",
           "type": "Stock",
           "size": 1605277972,
-          "sha256": "2d4168fb4e3df1f9afff9acbdce11dc741df90db79dbadb89586bc13747d08fa",
+          "sha256": "22a5e3cf8b730787bde989e1b2d2a3f6ca2356857b46138cef55780afe404dac",
           "url": "https://github.com/y1-community/y2linux-vpod-mirror/releases/download/0.5.5/rom_y2-linux-legacy.zip",
           "fallback_url": "https://github.com/ryan-specter/y2linux-vpod-mirror/releases/download/0.5.5/rom_y2-linux-legacy.zip"
         },
@@ -222,7 +222,7 @@
           "model": "Y2",
           "type": "Stock",
           "size": 1641280463,
-          "sha256": "51439b9639202de441744fc763ca0e7dcc3a91ff73d6988b72939faa630926f7",
+          "sha256": "58312f4b2643ae6457ec7bf5a79ce7114bfbcd130a10a43c8a6fefce57bf261a",
           "url": "https://github.com/y1-community/y2linux-vpod-mirror/releases/download/0.5.5/rom_y2-macos.zip",
           "fallback_url": "https://github.com/ryan-specter/y2linux-vpod-mirror/releases/download/0.5.5/rom_y2-macos.zip"
         }
