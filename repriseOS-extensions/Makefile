@@ -3,7 +3,7 @@ SDK ?= ../osos-lab/rvx-sdk
 OUT ?= build
 extensions := album-artists appearance balance bass-enhancement bluetooth channels chapter-marks \
               chapter-menu clicker-modes compressor cover-grid crossfeed dsp equalizer \
-              eu-volume-limit extension-info fast-seek fatigue-reduction file-info \
+              credits eu-volume-limit extension-info fast-seek fatigue-reduction file-info \
               homebrew iap-auth-bypass library-sorting long-audio-fix night-shift playback-log \
               playback-queue progress-indicator sleep-timer sound-menu surround wifi \
               youtube-music
@@ -49,9 +49,9 @@ check:
 	"$(OUT)/test-night-shift"
 	$(CC) $(TEST_FLAGS) -Iextensions/shared extensions/bluetooth/test.c -o "$(OUT)/test-bluetooth"
 	"$(OUT)/test-bluetooth"
-	$(CC) $(TEST_FLAGS) -Iextensions/shared extensions/wifi/test.c -o "$(OUT)/test-wifi"
+	$(CC) $(TEST_FLAGS) -Iextensions/shared -Iextensions/better-keyboard extensions/wifi/test.c extensions/better-keyboard/sets.c -o "$(OUT)/test-wifi"
 	"$(OUT)/test-wifi"
-	$(CC) $(TEST_FLAGS) -Iextensions/shared -Iextensions/youtube-music extensions/youtube-music/test.c -o "$(OUT)/test-youtube-music"
+	$(CC) $(TEST_FLAGS) -Iextensions/shared -Iextensions/better-keyboard -Iextensions/youtube-music extensions/youtube-music/test.c -o "$(OUT)/test-youtube-music"
 	"$(OUT)/test-youtube-music"
 	$(CC) $(TEST_FLAGS) extensions/playback-log/test.c -o "$(OUT)/test-playback-log"
 	"$(OUT)/test-playback-log"

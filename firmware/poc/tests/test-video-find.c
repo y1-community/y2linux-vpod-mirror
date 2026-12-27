@@ -112,6 +112,13 @@ static void pump(int times)
     }
 }
 
+static int hook_on, hook_cleared;
+static void test_host_hook(int on)
+{
+    hook_on = on;
+    if (!on) hook_cleared++;
+}
+
 int main(void)
 {
     char base[] = "/tmp/video-find.XXXXXX";
@@ -481,7 +488,7 @@ int main(void)
         /* Leaving drops the plane: stop after the short grace, not a second. */
         video_classic_tick(0, 1, 0);
         assert(video_active());
-        g_plane_lost_at -= 1000;
+        g_plane_lost_at -= CLASSIC_PLANE_LOST_MS + 100;
         video_classic_tick(0, 1, 0);
         assert(!video_active());
 
@@ -499,6 +506,7 @@ int main(void)
          * while the audio jobs stop means the guest left the player: stop. */
         video_classic_tick(1, 0, 0);
         g_started -= 2000;
+        g_started_wall -= 2000;
         g_dsp_job_at -= 1000;
         video_classic_tick(1, 0, 0);
         assert(!video_active());
@@ -509,6 +517,7 @@ int main(void)
         video_classic_tick(1, 1, 7);
         assert(video_active() && !video_paused());
         g_started -= 2000;
+        g_started_wall -= 2000;
         g_dsp_job_at -= 1000;
         video_classic_tick(1, 1, 7);
         assert(video_active() && video_paused());
@@ -534,6 +543,44 @@ int main(void)
         pump(100);
         assert(!video_active());
         video_set_sink(NULL);
+
+        /* Seeking keeps host plane ownership; a deferred audio-sync target
+         * survives a tick where the guest plane is between buffers. */
+        char seekhold[1200];
+        snprintf(seekhold, sizeof seekhold, "%s/seekhold.sh", base);
+        FILE *shf = fopen(seekhold, "w");
+        assert(shf != NULL);
+        fputs("#!/bin/sh\n"
+              "printf 'duration_ms=60000\\n' > \"$3\"\n"
+              "while true; do\n"
+              "  printf '\\111\\120\\126\\061\\001\\000\\001\\000\\000\\000\\000\\000\\000\\000\\000\\000\\377\\377' > \"$2\"\n"
+              "  sleep 0.2\n"
+              "done\n", shf);
+        fclose(shf);
+        assert(chmod(seekhold, 0755) == 0);
+        setenv("PODIUM_VIDEO", seekhold, 1);
+        video_stop();
+        video_set_host_hook(test_host_hook);
+        hook_on = hook_cleared = 0;
+        feed(cluster_lba(mv2));
+        video_classic_tick(1, 1, 0);
+        assert(video_active());
+        assert(hook_on == 1);
+        hook_cleared = 0;
+        assert(video_seek(5000) == 0);
+        assert(hook_cleared == 0 && hook_on == 1);
+        /* Seek backdates the film clock; the 1.5 s grace must still be wall time. */
+        video_classic_tick(1, 0, 0);
+        assert(video_active());
+        video_stop();
+        assert(hook_cleared == 1 && hook_on == 0);
+        g_sync_target_ms = 5000;
+        g_active = 1;
+        g_pid = -1;
+        video_classic_tick(0, 1, 0);
+        assert(g_sync_target_ms == 5000);
+        g_sync_target_ms = -1;
+        video_set_host_hook(NULL);
     }
 
     /* A BPB with 4096-byte FAT sectors scales to the 512-byte disk sectors

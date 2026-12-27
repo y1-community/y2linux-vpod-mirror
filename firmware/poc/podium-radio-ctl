@@ -24,6 +24,7 @@
 #   route [PCM]              print or set the ALSA PCM the vPod plays to
 #   wifi-state               state<TAB>ssid<TAB>ip
 #   wifi-power on|off
+#   wifi-online              switches Wi-Fi on and waits for a network it knows
 #   wifi-scan                BSSID<TAB>SIGNAL<TAB>SECURE(0|1)<TAB>SSID, strongest
 #                            entry per network name, strongest first
 #   wifi-saved               ID<TAB>SSID<TAB>FLAGS
@@ -49,6 +50,11 @@
 #                            one line each: the HLE accessories the layer presents
 #   acc-mic on|off           present (or withdraw) the microphone accessory
 #   acc-fm on|off            present (or withdraw) the FM radio remote; the guest tunes
+#   fm-state                 available, jack, mode, tuner power, kHz, signal, stereo
+#   fm-jack                  1 when a plug is in the 3.5mm jack (the FM antenna)
+#   fm-mode [native|iridium] print or choose the FM mode: native = the guest's
+#                            own Radio screen through the virtual remote; iridium
+#                            = Iridium's own FM player
 #   mic-source [internal|bluetooth]  print or choose the microphone preference
 #   mic-refresh              re-pick the microphone capture device for the
 #                            preference, with fallback to the other source
@@ -101,6 +107,7 @@ BT_PREF=${PODIUM_BT_PREF:-/data/bluetooth/preferred-audio}
 BT_ROUTE_STATE=${PODIUM_BT_ROUTE_STATE:-/run/podium/bt-route-state}
 BT_ENABLED_FILE=${PODIUM_BT_ENABLED_FILE:-/data/bluetooth/enabled}
 WPA="wpa_cli -i wlan0"
+TAB=$(printf '\t')
 # bt-route-watch follows the active guest's mode every pass; every other
 # command resolves its fork once here.
 if [ "${1:-}" = bt-route-watch ] && [ -z "${PODIUM_CONFIG_DIR:-}" ]; then
@@ -111,6 +118,14 @@ fi
 
 ok() { echo ok; exit 0; }
 fail() { printf 'error\t%s\n' "$*"; exit 1; }
+has_address() { $WPA status 2>/dev/null | grep -q '^ip_address='; }
+# Up to 8 s for the supplicant after the radio was switched on.
+wpa_ready() {
+    for _ in $(seq 1 16); do
+        $WPA status >/dev/null 2>&1 && return
+        sleep 0.5
+    done
+}
 
 # The USB connection and accessory state the runtime reads. They are plain
 # files so every process sees the same choice without a daemon in the middle.
@@ -122,6 +137,10 @@ ENHANCE_FILE=${PODIUM_ENHANCE_FILE:-/data/iridium/enhance}
 # remote's SetTunerCtrl/SetTunerFreq writes these, so the guest tunes the same
 # tuner whose capture ALSA feeds into its radio app.
 FM_SYSFS=${PODIUM_FM_SYSFS:-/sys/devices/platform/18070000.connectivity/fm}
+FM_FREQ_FILE=${PODIUM_FM_FREQ_FILE:-/data/podium/fm-frequency}
+FM_STATIONS_FILE=${PODIUM_FM_STATIONS_FILE:-/data/podium/fm-stations}
+FM_MODE_FILE=${PODIUM_FM_MODE_FILE:-/data/podium/fm-mode}
+FM_REQUEST_FILE=${PODIUM_FM_REQUEST:-/run/podium/fm-request}
 
 # The foreground guest as the capability table names it. The mode file is the
 # same one the front end and the config directories use, so an accessory the
@@ -331,6 +350,59 @@ fm_available() {
     arecord -l 2>/dev/null | grep -q 'FM Capture'
 }
 
+# 1 when a plug is in the 3.5mm jack. The jack is also the FM antenna.
+# podium-emulator publishes the Y2Audio Headphone switch in
+# /run/podium/headphones; PODIUM_DOCK_JACK overrides it for tests.
+fm_jack() {
+    v=${PODIUM_DOCK_JACK:-}
+    if [ -n "$v" ]; then [ "$v" = 0 ] && return 1 || return 0; fi
+    f=${PODIUM_JACK_FILE:-/run/podium/headphones}
+    if [ -r "$f" ]; then
+        v=$(tr -d ' \r\n' < "$f" 2>/dev/null) || :
+        [ "$v" = 1 ] && return 0
+        [ "$v" = 0 ] && return 1
+    fi
+    if [ -r /sys/class/switch/h2w/state ]; then
+        v=$(tr -d ' \r\n' < /sys/class/switch/h2w/state 2>/dev/null) || :
+        case "$v" in ''|*[!0-9xXa-fA-F]*) ;; *) [ $((v & 2)) -ne 0 ] && return 0 || return 1;; esac
+    fi
+    return 1
+}
+
+# native: the emulated iPod Radio Remote; iridium: the Iridium FM player.
+# The default follows the guest: Rockbox and forks get the Iridium player,
+# the iPod software gets its own Radio screen.
+fm_mode_now() {
+    v=$(state_read "$FM_MODE_FILE" '')
+    case "$v" in native|iridium) printf '%s\n' "$v"; return;; esac
+    case "$(guest_now)" in rockbox|rockbox:*) printf 'iridium\n';; *) printf 'native\n';; esac
+}
+
+fm_state_print() {
+    printf 'available\t%s\n' "$(fm_available && echo 1 || echo 0)"
+    printf 'jack\t%s\n' "$(fm_jack && echo 1 || echo 0)"
+    printf 'mode\t%s\n' "$(fm_mode_now)"
+    if fm_available; then
+        p=$(cat "$FM_SYSFS/power" 2>/dev/null | tr -d ' \r\n') || :
+        printf 'powered\t%s\n' "${p:-0}"
+        k=$(cat "$FM_SYSFS/frequency" 2>/dev/null | tr -d ' \r\n') || :
+        printf 'khz\t%s\n' "${k:-0}"
+        if [ "${p:-0}" = 1 ]; then
+            s=$(cat "$FM_SYSFS/signal" 2>/dev/null) || :
+            case "$s" in
+            rssi_dbm=*)
+                dbm=${s#rssi_dbm=}; dbm=${dbm%% *}
+                st=${s##*stereo=}
+                printf 'signal\t%s\n' "$dbm"
+                printf 'stereo\t%s\n' "$st";;
+            esac
+        fi
+    fi
+    c=$(capture_device fm 2>/dev/null) || c=
+    c=${c#alsa:}
+    printf 'capture\t%s\n' "${c:-plughw:0,2}"
+}
+
 # The ALSA capture the kernel exposes, as acc.c's arecord needs it. "card 0:
 # ..., device 2: FM Capture" becomes alsa:plughw:0,2 (plughw resamples the
 # tuner's 48 kHz to acc.c's 44.1 kHz). The mic capture is any capture line
@@ -428,9 +500,20 @@ bt-power)
     ok;;
 bt-scan)
     secs=${2:-8}
+    case "$secs" in ''|*[!0-9]*|0) secs=8;; esac
+    printf '@progress 5 Scanning for Bluetooth devices\n'
     # "scan on" stops when bluetoothctl exits, so it runs for the whole window.
-    timeout "$((secs + 2))" bluetoothctl --timeout "$secs" scan on >/dev/null 2>&1 ||
-        timeout "$secs" bluetoothctl scan on >/dev/null 2>&1
+    ( timeout "$((secs + 2))" bluetoothctl --timeout "$secs" scan on >/dev/null 2>&1 ||
+      timeout "$secs" bluetoothctl scan on >/dev/null 2>&1 ) &
+    scan_pid=$!
+    i=1
+    while kill -0 "$scan_pid" 2>/dev/null && [ "$i" -lt "$secs" ]; do
+        printf '@progress %d Scanning for Bluetooth devices\n' "$((10 + i * 80 / secs))"
+        sleep 1
+        i=$((i + 1))
+    done
+    wait "$scan_pid" 2>/dev/null || :
+    printf '@progress 100 Scan complete\n'
     ok;;
 bt-list)
     btctl devices | while read -r _ addr name; do
@@ -449,6 +532,7 @@ bt-list)
     done;;
 bt-connect)
     addr=${2:-}; [ -n "$addr" ] || fail usage
+    printf '@progress 10 Preparing Bluetooth\n'
     btctl power on >/dev/null
     # BlueZ pairs without bonding (no key is kept, so the pairing is gone
     # after a restart) while the adapter is not pairable: make it pairable.
@@ -469,6 +553,7 @@ bt-connect)
         info=
     fi
     if [ "$(info_field "$info" Paired)" != yes ]; then
+        printf '@progress 30 Pairing Bluetooth device\n'
         bt_pair_agent "$addr" || {
             # The device may need a moment after discovery; one bounded retry.
             sleep 1
@@ -476,14 +561,16 @@ bt-connect)
                 fail "pairing failed: put the headphones in pairing mode and try again"
         }
     fi
+    printf '@progress 60 Connecting Bluetooth audio\n'
     btctl trust "$addr" >/dev/null
     # Some headsets auto-connect A2DP immediately after pairing/trusting;
     # avoid kicking a fresh link with a redundant connect call.
     info=$(btctl info "$addr")
     connected=
     [ "$(info_field "$info" Connected)" = yes ] && connected=1
-    for _ in 1 2; do
+    for n in 1 2; do
         [ -n "$connected" ] && break
+        printf '@progress %d Connecting Bluetooth audio\n' "$((60 + n * 10))"
         btctl connect "$addr" | grep -q -iE 'connection successful|already connected' && { connected=1; break; }
         # Some controllers connect the audio link but report the attempt as
         # failed. Ask BlueZ for the state before retrying or giving up.
@@ -499,6 +586,7 @@ bt-connect)
     state_write "$BT_ROUTE_STATE" "$addr	$PODIUM_CONFIG_DIR" 2>/dev/null || :
     /usr/bin/iridium-keychain save >/dev/null 2>&1 || :
     mic_refresh_if_on
+    printf '@progress 100 Connected\n'
     ok;;
 bt-disconnect)
     addr=${2:-}; [ -n "$addr" ] || fail usage
@@ -538,6 +626,79 @@ bt-route-watch)
 route)
     if [ $# -ge 2 ]; then route_set "$2"; ok; fi
     cat "$ROUTE" 2>/dev/null || echo default;;
+features)
+    # Capability lines for the guest plugin menus (docs/GUEST-MENUS.md).
+    printf 'remote\tyes\n'
+    if [ -x /usr/bin/podium-wireless ]; then printf 'wireless\tyes\n'; else printf 'wireless\tno\n'; fi
+    if command -v iridium-youtube-ctl >/dev/null 2>&1; then printf 'youtube\tyes\n'; else printf 'youtube\tno\n'; fi;;
+audio-routes)
+    # The same outputs the Linux Audio Output menu offers, as
+    # <id>\t<label>\t<active 0|1> lines for the Rockbox plugin.
+    cur=$(cat "$ROUTE" 2>/dev/null | tr -d '\r\n' || :); [ -n "$cur" ] || cur=default
+    sending=0; send_name=
+    if [ -s "$PODIUM_WIRELESS_DIR/state" ]; then
+        if IFS="$TAB" read -r st proto send_name < "$PODIUM_WIRELESS_DIR/state"; then
+            [ "$st" = sending ] && sending=1
+        fi
+    fi
+    if [ "$sending" = 0 ] && { [ "$cur" = default ] || [ -z "$cur" ]; }; then defact=1; else defact=0; fi
+    printf 'default\tAutomatic\t%s\n' "$defact"
+    if [ "$sending" = 0 ] && [ "$cur" = speaker ]; then sact=1; else sact=0; fi
+    printf 'speaker\tSpeaker\t%s\n' "$sact"
+    if [ "$sending" = 0 ] && [ "$cur" = headphones ]; then hact=1; else hact=0; fi
+    printf 'headphones\tWired headphones\t%s\n' "$hact"
+    if command -v bluetoothctl >/dev/null 2>&1; then
+        btctl devices 2>/dev/null | while read -r _ addr name; do
+            case "$addr" in ??:??:??:??:??:??) ;; *) continue;; esac
+            info=$(btctl info "$addr")
+            kind=other
+            case "$info" in *0000110b-0000-1000-8000-00805f9b34fb*|*"Audio Sink"*) kind=audio;; esac
+            case "$(info_field "$info" Icon)" in audio-*) kind=audio;; esac
+            [ "$kind" = audio ] || continue
+            flags=
+            [ "$(info_field "$info" Paired)" = yes ] && flags="${flags}P"
+            [ "$(info_field "$info" Connected)" = yes ] && flags="${flags}C"
+            [ -n "$flags" ] || continue
+            alias=$(info_field "$info" Alias)
+            if [ "$sending" = 0 ] && printf '%s' "$cur" | grep -q "$addr"; then act=1; else act=0; fi
+            printf 'bluealsa:DEV=%s,PROFILE=a2dp\t%s\t%s\n' "$addr" "${alias:-${name:-$addr}}" "$act"
+        done
+    fi
+    if [ -s "$PODIUM_WIRELESS_DIR/devices.tsv" ]; then
+        while IFS="$TAB" read -r id proto name _rest; do
+            [ -n "$id" ] && [ -n "$name" ] || continue
+            if [ "$sending" = 1 ] && [ "$send_name" = "$name" ]; then act=1; else act=0; fi
+            printf 'wireless:%s\t%s\t%s\n' "$id" "$name" "$act"
+        done < "$PODIUM_WIRELESS_DIR/devices.tsv"
+    fi;;
+audio-route)
+    id=${2:-}; [ -n "$id" ] || fail usage
+    case "$id" in
+        default|"") route_set ""; ok;;
+        speaker|headphones)
+            /usr/bin/podium-wireless --stop >/dev/null 2>&1 || :
+            route_set "$id"; ok;;
+        bluealsa:*)
+            /usr/bin/podium-wireless --stop >/dev/null 2>&1 || :
+            route_set "$id"; ok;;
+        wireless:*)
+            wid=${id#wireless:}; [ -n "$wid" ] || fail "unknown audio output"
+            [ -x /usr/bin/podium-wireless ] || fail "the wireless sender is not installed"
+            /usr/bin/podium-wireless --stop >/dev/null 2>&1 || :
+            mkdir -p "$PODIUM_WIRELESS_DIR"
+            setsid /usr/bin/podium-wireless --send "$wid" \
+                >"$PODIUM_WIRELESS_DIR/start.log" 2>&1 </dev/null &
+            for _ in $(seq 1 40); do
+                state=$(cat "$PODIUM_WIRELESS_DIR/state" 2>/dev/null)
+                case "$state" in
+                sending*) ok;;
+                error*) fail "$(printf '%s' "$state" | cut -f2-)";;
+                esac
+                sleep 0.25
+            done
+            fail "the receiver did not start";;
+        *) fail "unknown audio output";;
+    esac;;
 wifi-state)
     st=$($WPA status 2>/dev/null)
     state=$(printf '%s\n' "$st" | sed -n 's/^wpa_state=//p')
@@ -546,10 +707,31 @@ wifi-state)
     printf '%s\t%s\t%s\n' "${state:-OFF}" "$ssid" "$ip";;
 wifi-power)
     case "${2:-}" in on|off) y2-radio wifi "$2" >/dev/null 2>&1 || fail "the radio did not switch";; *) fail usage;; esac
+    # The supplicant answers a moment after the radio is on; a scan before that fails.
+    if [ "$2" = on ]; then wpa_ready; fi
     ok;;
+wifi-online)
+    # For something that needs the internet while the player is offline: Wi-Fi on,
+    # then time for a network it knows. The menu that asked shows the list of
+    # networks when this fails.
+    has_address && ok
+    $WPA status >/dev/null 2>&1 || y2-radio wifi on >/dev/null 2>&1 || fail "Wi-Fi did not turn on"
+    wpa_ready
+    [ "$($WPA list_networks 2>/dev/null | tail -n +2 | wc -l)" -gt 0 ] || fail "no known network"
+    $WPA reconnect >/dev/null 2>&1
+    for _ in $(seq 1 12); do
+        has_address && ok
+        sleep 1
+    done
+    fail "no known network in reach";;
 wifi-scan)
+    printf '@progress 10 Scanning for Wi-Fi networks\n'
     $WPA scan >/dev/null 2>&1 || fail "Wi-Fi is off"
-    sleep 4
+    for i in 1 2 3 4; do
+        printf '@progress %d Scanning for Wi-Fi networks\n' "$((10 + i * 20))"
+        sleep 1
+    done
+    printf '@progress 95 Reading scan results\n'
     # scan_results: bssid / frequency / signal level / flags / ssid
     $WPA scan_results 2>/dev/null | tail -n +2 |
         awk -F'\t' '$5 != "" {
@@ -561,6 +743,7 @@ wifi-saved)
 wifi-join)
     ssid=${2:-}; [ -n "$ssid" ] || fail usage
     psk=; IFS= read -r psk || :
+    printf '@progress 10 Joining Wi-Fi network\n'
     id=$($WPA add_network 2>/dev/null | tail -n1)
     case "$id" in ''|*[!0-9]*) fail "Wi-Fi is off";; esac
     # The name goes in hex, so quotes and other characters in it stay exact.
@@ -579,11 +762,16 @@ wifi-join)
     $WPA select_network "$id" >/dev/null
     $WPA save_config >/dev/null 2>&1 || :
     /usr/bin/iridium-keychain save >/dev/null 2>&1 || :
-    for _ in $(seq 1 20); do
+    printf '@progress 20 Waiting for the network\n'
+    for n in $(seq 1 20); do
         st=$($WPA status 2>/dev/null)
         case "$st" in *wpa_state=COMPLETED*)
-            case "$st" in *ip_address=*) ok;; esac;;
+            case "$st" in *ip_address=*)
+                printf '@progress 100 Connected\n'
+                ok;;
+            esac;;
         esac
+        printf '@progress %d Connecting to the network\n' "$((20 + n * 4))"
         sleep 1
     done
     case "$($WPA status 2>/dev/null)" in
@@ -685,8 +873,26 @@ guest-stop)
     kill -TERM "$pid" 2>/dev/null || fail "could not stop the player"
     ok;;
 system-poweroff)
-    sync
-    /sbin/poweroff >/dev/null 2>&1 &
+    # Answer at once so a guest can keep its Powering Off screen. The helper
+    # stops the guest the way S90conduit stop does (emulator, then runner),
+    # unmounts host views of the card, syncs, then powers off. podium-usbd
+    # and umtprd stay up: killing them drops a computer's mounted disk.
+    (
+        sleep 1
+        for p in $(pidof podium-emulator 2>/dev/null); do kill -TERM "$p" 2>/dev/null || :; done
+        i=0
+        while pidof runner-y2 >/dev/null 2>&1 && [ "$i" -lt 60 ]; do
+            sleep 0.1
+            i=$((i + 1))
+        done
+        for p in $(pidof runner-y2 2>/dev/null); do kill -TERM "$p" 2>/dev/null || :; done
+        if [ -x /usr/bin/iridium-vpod ]; then
+            /usr/bin/iridium-vpod umount /mnt/ipod >/dev/null 2>&1 || :
+            /usr/bin/iridium-vpod umount /media/internal/music >/dev/null 2>&1 || :
+        fi
+        sync
+        /sbin/poweroff
+    ) >/dev/null 2>&1 &
     ok;;
 present-set)
     m=${2:-}; [ -n "$m" ] || fail usage
@@ -747,9 +953,94 @@ mic-watch)
     done
     rm -f "$MIC_WATCH_PID" 2>/dev/null || :
     exit 0;;
+fm-state)
+    fm_state_print;;
+fm-jack)
+    fm_jack && echo 1 || echo 0;;
+fm-mode)
+    if [ $# -ge 2 ]; then
+        case "$2" in native|iridium) ;; *) fail usage;; esac
+        state_write "$FM_MODE_FILE" "$2" || fail "could not save the FM radio mode"
+        ok
+    fi
+    fm_mode_now;;
+fm-power)
+    case "${2:-}" in on|off) ;; *) fail usage;; esac
+    fm_available || fail "no FM tuner: the MT6627 device or FM Capture PCM is missing"
+    if [ "$2" = on ]; then
+        [ -w "$FM_SYSFS/power" ] || fail "the FM tuner is not writable"
+        if ! printf '1\n' > "$FM_SYSFS/power" 2>/dev/null; then
+            err=$(cat "$FM_SYSFS/state" 2>/dev/null) || :
+            fail "FM tuner did not power on${err:+ ($err)}"
+        fi
+        p=$(cat "$FM_SYSFS/power" 2>/dev/null | tr -d ' \r\n') || :
+        [ "$p" = 1 ] || fail "FM tuner did not power on"
+        khz=$(state_read "$FM_FREQ_FILE" '')
+        case "$khz" in ''|*[!0-9]*) khz=;; esac
+        [ -n "$khz" ] && printf '%s\n' "$khz" > "$FM_SYSFS/frequency" 2>/dev/null || :
+    else
+        printf '0\n' > "$FM_SYSFS/power" 2>/dev/null || :
+    fi
+    ok;;
+fm-tune)
+    khz=${2:-}
+    case "$khz" in ''|*[!0-9]*) fail usage;; esac
+    [ "$khz" -ge 87500 ] && [ "$khz" -le 108000 ] || fail "frequency out of the FM band"
+    [ $((khz % 50)) -eq 0 ] || fail "frequency must be a multiple of 50 kHz"
+    p=$(cat "$FM_SYSFS/power" 2>/dev/null | tr -d ' \r\n') || :
+    if [ "${p:-0}" = 1 ]; then
+        printf '%s\n' "$khz" > "$FM_SYSFS/frequency" 2>/dev/null || fail "could not tune to $khz kHz"
+    else
+        [ -e "$FM_SYSFS/frequency" ] && printf '%s\n' "$khz" > "$FM_SYSFS/frequency" 2>/dev/null || :
+    fi
+    state_write "$FM_FREQ_FILE" "$khz" || :
+    printf 'khz\t%s\n' "$khz"
+    ok;;
+fm-seek)
+    dir=${2:-}
+    case "$dir" in up|down) ;; *) fail usage;; esac
+    p=$(cat "$FM_SYSFS/power" 2>/dev/null | tr -d ' \r\n') || :
+    [ "${p:-0}" = 1 ] || fail "the tuner is off"
+    printf '%s\n' "$dir" > "$FM_SYSFS/seek" 2>/dev/null || fail "seek found no station"
+    khz=$(cat "$FM_SYSFS/frequency" 2>/dev/null | tr -d ' \r\n') || :
+    [ -n "$khz" ] && state_write "$FM_FREQ_FILE" "$khz" || :
+    printf 'khz\t%s\n' "${khz:-0}"
+    ok;;
+fm-scan)
+    step=${2:-100}
+    case "$step" in 50|100) ;; *) fail usage;; esac
+    p=$(cat "$FM_SYSFS/power" 2>/dev/null | tr -d ' \r\n') || :
+    [ "${p:-0}" = 1 ] || fail "the tuner is off"
+    printf '%s\n' "$step" > "$FM_SYSFS/scan" 2>/dev/null || fail "the band scan failed"
+    scan=$(cat "$FM_SYSFS/scan" 2>/dev/null) || scan=
+    tmp="${FM_STATIONS_FILE}.new.$$"
+    mkdir -p "${FM_STATIONS_FILE%/*}" 2>/dev/null || :
+    if : > "$tmp" 2>/dev/null; then
+        printf '%s\n' "$scan" | while read -r k d; do
+            [ -n "$k" ] && printf '%s\t%s\n' "$k" "$d"
+        done > "$tmp"
+        mv -f "$tmp" "$FM_STATIONS_FILE" 2>/dev/null || rm -f "$tmp"
+    else
+        printf '%s\n' "$scan" | while read -r k d; do
+            [ -n "$k" ] && printf '%s\t%s\n' "$k" "$d"
+        done
+    fi
+    if [ -r "$FM_STATIONS_FILE" ]; then cat "$FM_STATIONS_FILE"; fi
+    ok;;
+fm-stations)
+    [ -r "$FM_STATIONS_FILE" ] && cat "$FM_STATIONS_FILE"
+    :;;
+fm-open)
+    mkdir -p "${FM_REQUEST_FILE%/*}" 2>/dev/null || :
+    : > "$FM_REQUEST_FILE" 2>/dev/null || fail "could not ask the player to start FM radio"
+    ok;;
 acc-fm)
     case "${2:-}" in on|off) ;; *) fail usage;; esac
     [ -z "${3:-}" ] || fail "the guest controls FM tuning; acc-fm only attaches the radio remote"
+    case "$(guest_now)" in
+        rockbox|rockbox:*)
+            [ "$2" = off ] || fail "Rockbox has no FM radio accessory; only the iPod software can attach it" ;;
+    esac
     if [ "$2" = on ] && ! fm_available; then
         fail "no FM source: install the MT6627 firmware or name one with PODIUM_FM_CAPTURE or $ACC_DIR/fm.pcm"
     fi

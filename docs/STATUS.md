@@ -1,4 +1,4 @@
-> **Superseded.** This file is a point-in-time snapshot from 2026-12-05 and is superseded by [`docs/plan/README.md`](plan/README.md) and [`docs/plan/01-implementation-plan.md`](plan/01-implementation-plan.md). See also [`docs/USB-DEBUG-AND-DUAL-IPOD.md`](USB-DEBUG-AND-DUAL-IPOD.md) §7 and [`docs/REPRISE-USB-DEBUG.md`](REPRISE-USB-DEBUG.md) §11 for the 2026-12-15 RepriseOS 0.5.5 + Track 1 dual-iPod verification snapshot.
+> **Superseded.** This file is a point-in-time snapshot from 2026-12-05 and is superseded by [`docs/plan/README.md`](plan/README.md), [`docs/plan/01-implementation-plan.md`](plan/01-implementation-plan.md), and the current visual guide [`docs/FEATURES-AND-PROGRESS.md`](FEATURES-AND-PROGRESS.md). See also [`docs/USB-DEBUG-AND-DUAL-IPOD.md`](USB-DEBUG-AND-DUAL-IPOD.md) §7 and [`docs/REPRISE-USB-DEBUG.md`](REPRISE-USB-DEBUG.md) §11 for the 2026-12-15 RepriseOS 0.5.5 + Track 1 dual-iPod verification snapshot.
 
 ## 2026-12-15 Track 1 Update (RepriseOS 0.5.5 + Dual-iPod `RVUD v2` + Track 1 Rendering/JIT)
 
@@ -153,9 +153,8 @@ player is absent.
 
 ## Configured peers and scheduler
 
-`tools/peers` names exactly three lab correspondents: linux `deck@192.168.1.253`,
-mac `ryan@192.168.1.217`, and player `root@192.168.1.229` (the Wi-Fi lease
-measured on 2026-12-07). The Mac's
+`tools/peers` names exactly three lab correspondents: linux `deck@LINUX_ADDRESS`,
+mac `ryan@MAC_ADDRESS`, and player `root@Y2_ADDRESS`. The Mac's
 `com.vpod.council` launchd agent runs `tools/council tick --jitter` at load and
 every 1800 seconds; the player's `/etc/crontabs/root` has one 30-minute council
 entry. The Linux host has the same council tick; the sync detector runs there

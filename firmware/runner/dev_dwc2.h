@@ -91,7 +91,7 @@ uint32_t dwc2_device_out_dma(uint8_t ep);
 /* Host traffic for a guest-driven device: the packet is queued and the guest's
  * own steps (its interrupt handler, its driver) complete the transfer. */
 void     dwc2_host_send_setup(const uint8_t setup[8]);
-void     dwc2_host_send_status(void);
+int      dwc2_host_send_status(void);
 void     dwc2_host_send_out(uint8_t ep, const uint8_t *buf, uint32_t len);
 unsigned dwc2_host_in_pending(uint8_t ep);
 unsigned dwc2_host_in_take(uint8_t ep, uint8_t *buf, uint32_t cap, uint32_t *got);
@@ -107,6 +107,7 @@ enum dwc2_guest_event {
     DWC2_EV_OUT_ARM,  /* DOEPCTLn.EPENA written: a receive buffer is offered */
     DWC2_EV_STALL,    /* EPCTL.STALL changed; arg bit 1 = IN, bit 0 = stalled */
     DWC2_EV_ACK,      /* the guest cleared core interrupts (GINTSTS write) */
+    DWC2_EV_EP0_ACK,  /* the guest cleared endpoint 0's transfer-complete */
 };
 /* Install the bridge's handler (NULL removes it). It runs inside the guest's
  * register write, after the write took effect. For DWC2_EV_IN_ARM a return of

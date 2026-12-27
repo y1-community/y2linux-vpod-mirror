@@ -4,7 +4,9 @@
  * networks, and forgets saved ones. Secured networks use the guest's
  * click-wheel keyboard so the password never leaves RepriseOS. */
 
+#include "ipod_page.h"
 #include "keyboard.h"
+#include "online.h"
 #include "radio.h"
 #include "rv_api.h"
 #include "rv_menus.h"
@@ -30,6 +32,8 @@ static char dlg_message[72];
 static char dlg_detail[64];
 static char job_ssid[64];
 static uint8_t pending_connect, pending_forget;
+static uint8_t password_to_confirm, password_reopen, password_choice;
+static void (*go_on)(void); /* what another extension waits for a network with */
 
 static void show_result(const char *message, const char *detail)
 {
@@ -43,6 +47,20 @@ static const char *pane_caption(const struct rv_context *ctx)
     return wifi_model_pane_caption(&model);
 }
 
+/* A network is joined: leave the list, and let the extension that sent the
+ * owner here go on. */
+static int hand_back(void)
+{
+    void (*then)(void) = go_on;
+
+    if (!then || !online())
+        return 0;
+    go_on = NULL;
+    rv_ui_pop(self);
+    then();
+    return 1;
+}
+
 static void scan_done(int ok, char *text)
 {
     working_close();
@@ -54,6 +72,8 @@ static void scan_done(int ok, char *text)
         rv_ui_push(self, "wifi-result", NULL);
         return;
     }
+    if (hand_back()) /* one it knows came into reach meanwhile */
+        return;
     wifi_model_scan_reply(&model, text);
     rv_ui_refresh(self, "wifi");
 }
@@ -64,12 +84,72 @@ static void start_scan(void)
                   scan_done);
 }
 
+static void power_done(int ok, char *text)
+{
+    if (ok) {
+        start_scan(); /* on the same page */
+        return;
+    }
+    working_close();
+    wifi_model_refresh(&model);
+    rv_ui_refresh(self, "wifi");
+    show_result(T(couldnt_turn_on), text);
+    rv_ui_push(self, "wifi-result", NULL);
+}
+
+/* Off is done at once. On takes the radio seconds, so the iPod runs on, and the
+ * networks follow. */
+static void toggle_power(void)
+{
+    if (model.powered) {
+        wifi_model_toggle_power(&model);
+        rv_ui_refresh(self, NULL);
+    } else {
+        working_start(self, "wifi-working", T(wifi), T(turning_on), RADIO_OP_WIFI_POWER, "on",
+                      power_done);
+    }
+}
+
+/* Opened from Settings, or by connect() with its own `arg`. */
 static void screen_opened(const struct rv_context *ctx)
 {
-    (void)ctx;
+    if (!ctx->arg)
+        go_on = NULL;
     model.notice[0] = 0;
-    start_scan();
+    wifi_model_refresh(&model);
+    if (go_on && !model.powered)
+        toggle_power(); /* the owner asked for a network */
+    else
+        start_scan();
 }
+
+/* ---- For the other extensions (online.h) ---------------------------------- */
+
+static void known_done(int ok, char *text)
+{
+    void (*then)(void) = go_on;
+
+    (void)text;
+    working_close();
+    if (ok) {
+        go_on = NULL;
+        then();
+    } else {
+        rv_ui_push(self, "wifi", &go_on);
+    }
+}
+
+static void connect(void (*then)(void), int choose)
+{
+    go_on = then;
+    if (choose)
+        rv_ui_push(self, "wifi", &go_on);
+    else
+        working_start(self, "wifi-working", T(wifi), T(connecting), RADIO_OP_WIFI_ONLINE, "",
+                      known_done);
+}
+
+static const struct wifi_service service = {connect};
 
 static uint32_t list_count(const struct rv_context *ctx)
 {
@@ -102,9 +182,8 @@ static int list_select(const struct rv_context *ctx, uint32_t index)
 {
     (void)ctx;
     if (index == 0) {
-        wifi_model_toggle_power(&model);
-        rv_ui_refresh(self, NULL);
-        return 1;
+        toggle_power();
+        return 0;
     }
     if (index == 1) {
         start_scan();
@@ -116,7 +195,7 @@ static int list_select(const struct rv_context *ctx, uint32_t index)
     selected_idx = index;
     if (wifi_model_needs_password(&model, index)) {
         join_idx = index;
-        rv_ui_push(self, "wifi-password", NULL);
+        page_push(self, "wifi-password");
         return 1;
     }
     radio_copy(dlg_message, sizeof dlg_message, model.nets[index].ssid);
@@ -137,8 +216,7 @@ static void ctx_scan(const struct rv_context *ctx)
 static void ctx_toggle(const struct rv_context *ctx)
 {
     (void)ctx;
-    wifi_model_toggle_power(&model);
-    rv_ui_refresh(self, NULL);
+    toggle_power();
 }
 
 static void join_done(int ok, char *text)
@@ -155,6 +233,8 @@ static void join_done(int ok, char *text)
         rv_ui_push(self, "wifi-result", NULL);
         return;
     }
+    if (hand_back())
+        return;
     wifi_model_refresh(&model);
     rv_ui_refresh(self, "wifi");
     show_result(T(connected), ssid);
@@ -257,19 +337,25 @@ static const char *dlg_detail_text(const struct rv_context *ctx)
 static void password_opened(const struct rv_context *ctx)
 {
     (void)ctx;
-    kb_reset(&wifi_kb, 1);
+    if (!password_reopen)
+        kb_reset(&wifi_kb, KB_SECRET);
+    password_reopen = 0;
+    password_to_confirm = 0;
+    kb_show(&wifi_kb, self);
 }
 
 static void password_closed(const struct rv_context *ctx)
 {
     (void)ctx;
-    kb_wipe(&wifi_kb);
+    kb_hide(&wifi_kb);
+    if (!password_to_confirm)
+        kb_wipe(&wifi_kb);
 }
 
 static void password_draw(const struct rv_context *ctx, int width, int height)
 {
     (void)ctx;
-    kb_head(0, join_idx < model.net_count ? model.nets[join_idx].ssid : "", T(password_prompt),
+    kb_head(join_idx < model.net_count ? model.nets[join_idx].ssid : "", T(password_prompt),
             width);
     kb_draw(&wifi_kb, width, height);
 }
@@ -280,13 +366,45 @@ static int password_input(const struct rv_context *ctx, const struct rv_input *i
 
     (void)ctx;
     if (r == KB_DONE) {
+        if (!wifi_kb.text[0]) {
+            rv_ui_pop(self);
+            return 1;
+        }
+        password_to_confirm = 1;
+        password_choice = 0xff;
+        radio_copy(dlg_message, sizeof dlg_message, T(password_connect));
+        radio_copy(dlg_detail, sizeof dlg_detail,
+                   join_idx < model.net_count ? model.nets[join_idx].ssid : "");
+        rv_ui_pop(self);
+        rv_ui_push(self, "wifi-password-confirm", NULL);
+        return 1;
+    }
+    if (r == KB_CHANGED)
+        rv_ui_invalidate(self, NULL);
+    return r != KB_IGNORED;
+}
+
+static int password_confirm_chosen(const struct rv_context *ctx, uint32_t button)
+{
+    (void)ctx;
+    password_choice = (uint8_t)button;
+    return 1;
+}
+
+static void password_confirm_closed(const struct rv_context *ctx)
+{
+    uint8_t choice = password_choice;
+
+    (void)ctx;
+    password_to_confirm = 0;
+    password_choice = 0xff;
+    if (choice == 0) {
         char password[KB_MAX + 1];
         int had = 0;
 
         radio_copy(password, sizeof password, wifi_kb.text);
         had = password[0] != 0;
         kb_wipe(&wifi_kb);
-        rv_ui_pop(self);
         if (had) {
             start_join(join_idx, password);
         } else {
@@ -299,11 +417,12 @@ static int password_input(const struct rv_context *ctx, const struct rv_input *i
             for (i = 0; i < sizeof password; i++)
                 p[i] = 0;
         }
-        return 1;
+    } else if (choice == 1) {
+        password_reopen = 1;
+        page_push(self, "wifi-password");
+    } else {
+        kb_wipe(&wifi_kb);
     }
-    if (r == KB_CHANGED)
-        rv_ui_invalidate(self, NULL);
-    return r != KB_IGNORED;
 }
 
 static int result_ok(const struct rv_context *ctx, uint32_t button)
@@ -316,6 +435,8 @@ static int result_ok(const struct rv_context *ctx, uint32_t button)
 static const rv_text_id saved_buttons[] = {RV_TEXT(connect), RV_TEXT(forget), RV_TEXT_STOCK(cancel)};
 static const rv_text_id one_ok[] = {RV_TEXT(ok)};
 static const rv_text_id join_buttons[] = {RV_TEXT(join), RV_TEXT_STOCK(cancel)};
+static const rv_text_id password_buttons[] = {RV_TEXT(connect), RV_TEXT(change_password),
+                                               RV_TEXT(back_to_list)};
 
 static const struct rv_context_row list_menu[] = {
     RV_CONTEXT_ROW(RV_ROW_ACTION(RV_TEXT(scan_networks), ctx_scan)),
@@ -340,14 +461,21 @@ static const struct rv_screen screens[] = {
     WORKING_PAGE("wifi-working", RV_TEXT(menu_cancels)),
     RV_SCREEN_CANVAS("wifi-password", RV_TEXT(wifi), password_draw, password_input,
                      .opened = password_opened, .closed = password_closed),
+    RV_SCREEN_DIALOG("wifi-password-confirm", RV_TEXT(wifi), 0, 0,
+                     password_buttons, password_confirm_chosen, .dialog.initial = 0,
+                     .dialog.message_text = dlg_message_text,
+                     .dialog.detail_text = dlg_detail_text,
+                     .closed = password_confirm_closed),
     RV_SCREEN_DIALOG("wifi-result", RV_TEXT(wifi), 0, 0,
                      one_ok, result_ok, .dialog.initial = 0,
                      .dialog.message_text = dlg_message_text,
                      .dialog.detail_text = dlg_detail_text),
 };
 
+/* After About, the first stock Settings row, so Bluetooth and Wi-Fi sit at
+ * the top of Settings and the stock rows keep their order. */
 static const struct rv_menu_entry entries[] = {
-    RV_MENU_ENTRY(RV_MENU_SETTINGS, RV_SETTINGS_BRIGHTNESS,
+    RV_MENU_ENTRY(RV_MENU_SETTINGS, RV_SETTINGS_ABOUT,
                   RV_ROW_PUSH(RV_TEXT(wifi), "wifi"),
                   .pane = RV_PANE(.caption_text = pane_caption,
                                   .bitmap = RV_BITMAP("settings-wifi"))),
@@ -357,12 +485,13 @@ static const struct rv_descriptor extension = {
     .size = sizeof extension,
     RV_SCREENS(screens),
     RV_ENTRIES(entries),
+    .service = &service,
 };
 
 const struct rv_descriptor *rv_module_entry(rv_extension_handle handle)
 {
     self = handle;
     wifi_model_init(&model);
-    kb_reset(&wifi_kb, 1);
+    kb_reset(&wifi_kb, KB_SECRET);
     return &extension;
 }

@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Put your music on it: Finder, iTunes, Apple Devices, Rhythmbox</title>
+<meta name="description" content="How to fill the player from a Mac, a Windows PC or Linux, and why your computer thinks it is an iPod.">
+<link rel="canonical" href="https://ryan-specter.github.io/y2linux-vpod/sync/">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Iridium and vPod">
+<meta property="og:title" content="Put your music on it: Finder, iTunes, Apple Devices, Rhythmbox">
+<meta property="og:description" content="How to fill the player from a Mac, a Windows PC or Linux, and why your computer thinks it is an iPod.">
+<meta property="og:url" content="https://ryan-specter.github.io/y2linux-vpod/sync/">
+<meta property="og:image" content="https://ryan-specter.github.io/y2linux-vpod/assets/iridium-dark-home.png">
+<meta name="twitter:card" content="summary">
+<meta name="twitter:title" content="Put your music on it: Finder, iTunes, Apple Devices, Rhythmbox">
+<meta name="twitter:description" content="How to fill the player from a Mac, a Windows PC or Linux, and why your computer thinks it is an iPod.">
+<meta name="twitter:image" content="https://ryan-specter.github.io/y2linux-vpod/assets/iridium-dark-home.png">
+<meta name="theme-color" content="#2cc3f2">
+<link rel="preload" href="../assets/fonts/source-sans-3-latin.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="../shared/poster.css">
+</head>
+<body data-poster="cyan">
+<!-- bar --><a class="skip" href="#main">Skip to the story</a>
+<header class="bar"><a class="name" href="../">Iridium &amp; vPod</a>
+<nav aria-label="Pages"><details><summary>Menu</summary><ul><li><a href="../iridium/">Iridium</a></li><li><a href="../vpod/">vPod</a></li><li><a href="../guide/">Getting started</a></li><li><a href="../everyday/">Everyday tasks</a></li><li><a href="../sync/" aria-current="page">Your music</a></li><li><a href="../developers/">For developers</a></li></ul></details></nav></header><!-- /bar -->
+<main id="main">
+<section class="poster lead flip"><div class="in"><div class="left"><h1>Plug it&nbsp;in.</h1><p class="big">Your computer says hello to an iPod. The iPod says hello back. Nobody mentions the elephant in the room.</p></div><div class="right"><div class="player"><img class="y2" src="../assets/y2.webp" srcset="../assets/y2-611.webp 611w, ../assets/y2.webp 1222w" sizes="(min-width: 56rem) 40rem, 84vw" width="1222" height="1979" fetchpriority="high" alt=""><div class="screen"><img src="../assets/y2-connected.png" width="480" height="360" alt="The Y2’s own screen after a sync with a Mac: OK to Disconnect"></div></div></div></div></section><section class="poster" data-poster="night"><div class="in"><h2>Which computer is on your&nbsp;desk?</h2>
+<ul class="hosts pick"><li><a href="#mac">A Mac</a></li><li><a href="#windows">Windows</a></li><li><a href="#linux">Linux</a></li></ul></div></section>
+<article class="read">
+<h2 id="mac">On a Mac</h2>
+<p>Since 2019 there’s no iTunes on a Mac. Its work was split in two: the Music app keeps your songs, and Finder puts them on the iPod.</p>
+<ol class="steps"><li>Put your songs or your ripped CDs into the <strong>Music</strong> app, as always.</li><li>Plug in the player. Open a <strong>Finder</strong> window. Your iPod is in the list on the left, by the name you gave it.</li><li>Click it, open the <strong>Music</strong> tab, tick <strong>Sync music</strong>, and choose everything or just a few albums.</li><li>Press <strong>Apply</strong>. When it’s done, click the small eject sign next to the name. Then unplug.</li></ol>
+<p>On an older Mac, iTunes does both jobs and the steps below are yours.</p>
+<h2 id="windows">On Windows</h2>
+<p>There are two ways in, depending on what you use.</p>
+<ol class="steps"><li><strong>iTunes</strong>: plug in, click the little iPod picture near the top, choose Music, tick Sync Music, press Apply.</li><li><strong>Apple Music with Apple Devices</strong>: songs live in Apple Music, and Apple Devices does the copying. Open it, choose your iPod on the left, then Music.</li><li>Before you unplug, eject. In both programs it’s a button beside the iPod’s name.</li></ol>
+<p>Songs you only rent from Apple Music’s subscription never worked on an iPod classic, and they don’t work here. Songs you bought or ripped do.</p>
+<h2 id="linux">On Linux</h2>
+<ol class="steps"><li>Plug in and open <strong>Rhythmbox</strong>. The iPod is in the list on the left.</li><li>Drag songs onto it.</li><li>Right-click it, choose Eject.</li></ol>
+<p>Rather not use a music program at all? Open the player like a memory stick and drop files into its <strong>Music</strong> folder. The next time the iPod starts, they’re in the library.</p>
+</article><section class="poster" data-poster="yellow"><div class="in"><h2 class="left">Two ways to pick up the&nbsp;phone.</h2><div class="right big"><p>When your computer calls, somebody on the player has to answer. Normally the iPod’s own software does, just like the real thing. That is called <strong>Default</strong>.</p><p>If your computer and the iPod can’t agree on something, switch to <strong>Alternative</strong> in the Quick Menu, under USB. Now the iPod takes a nap and Linux answers for it, in the same voice, with the same music.</p><p>That second way has a <a href="../progress/#limits">known problem</a> today. Try the first one first.</p></div></div></section><article class="read">
+<h2>The card format</h2>
+<p>Card setup, resets and erases make a FAT32 (Windows format) card. It works with Windows, Linux and Macs, and it is the only kind Rockbox can read. HFS+ is an experimental option for developers only, under Iridium’s Settings, Developer.</p>
+<p>To change an old Mac card, open Iridium’s Settings, Reset, Set up again. It erases the iPod’s part of the card, so fill it again afterwards.</p>
+<h2>The one rule</h2>
+<p>Eject before you unplug. An iPod writes its list of songs last, and if you pull the cable a moment too soon, that list is the thing that’s missing. The songs are there. The iPod just doesn’t know it.</p>
+<p>Did it anyway? We all do. Plug it back in, choose <strong>Connect now</strong> in the Quick Menu, and eject properly this time.</p>
+<h2>Before you plug it in</h2>
+<p><a href="../progress/#limits">Known problems today</a> is a short list. Read it first, above all with Rockbox, PodBox or RockPod on the player.</p>
+</article><a class="onward" data-poster="night" href="../how-it-was-built/"><span>All of this took a while.</span><strong>How it was made.</strong></a>
+</main>
+<!-- end --><footer class="end"><div>
+<div class="cols"><div><h2>Firmwares and players</h2><ul><li><a href="../repriseos/">RepriseOS</a></li><li><a href="../repriseos/extensions/">All extensions</a></li><li><a href="../ipod-classic/">iPod classic</a></li><li><a href="../rockbox/">Rockbox</a></li><li><a href="../lxde/">Iridium Full desktop</a></li><li><a href="../classy/">Classy compared</a></li><li><a href="../cost/">Restomod cost</a></li></ul></div><div><h2>Guides</h2><ul><li><a href="../guide/">Getting started</a></li><li><a href="../guide/rockbox/">Rockbox first steps</a></li><li><a href="../games/">Games</a></li><li><a href="../everyday/">Everyday tasks</a></li><li><a href="../controls/">Every button</a></li><li><a href="../finding-your-way/">Every menu</a></li><li><a href="../sync/">Your music</a></li></ul></div><div><h2>The project</h2><ul><li><a href="../iridium/">Iridium</a></li><li><a href="../vpod/">vPod</a></li><li><a href="../days/">A week with it</a></li><li><a href="../examples/">Everyday examples</a></li><li><a href="../how-it-was-built/">How it was made</a></li><li><a href="../progress/">What works so far</a></li><li><a href="../get/">How to get it</a></li><li><a href="../developers/">For developers</a></li><li><a href="../credits/">People</a></li></ul></div><ul class="links"><li><a href="https://github.com/ryan-specter/y2linux-vpod">The code on GitHub</a></li></ul></div>
+<p class="small"><strong>vPod is an iPod Classic emulator: an iPod emulator for the Innioasis Y2.</strong> Iridium is the Linux distribution, forked from <a href="https://github.com/SchulzCode/Y2Linux">Y2Linux</a>, that runs it on the Innioasis Y2.</p>
+<p class="small">Iridium and vPod are made by <a href="https://ko-fi.com/teamslide">Ryan Specter</a> with AI coding tools (agentic development tools): Claude, Antigravity, Freebuff and Grok Build. This is a hobby project with no tie to Apple or Innioasis. iPod, iTunes and Finder are Apple’s names, used here to say what works with what. Every screen on this site is a real picture taken from the running software.</p>
+</div></footer><!-- /end -->
+</body>
+</html>

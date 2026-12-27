@@ -53,8 +53,6 @@ IR_SKY_FN void ir_sky_page(const struct ir_canvas *c, const char *title)
     ir_text_centred(c, &UI_TITLE, c->w / 2, 15, title, 0xD8D8D8u, c->w - 90);
     ir_osos_battery_state(&pct, &mark);
     int n = IR_OSOS_BATT_W * IR_OSOS_BATT_H, level = pct < 0 ? 18 : pct * 22 / 100;
-    if (mark == IR_BATT_PLUG && pct >= 95)
-        level = 22;
     level = level < 0 ? 0 : level > 22 ? 22 : level;
     ir_sky_image(c, c->w - 31, 4, IR_OSOS_BATT_W, IR_OSOS_BATT_H, IR_SKY_BATT + level * n,
                  IR_SKY_BATT_A + level * n);
@@ -233,13 +231,21 @@ IR_SKY_FN void ir_sky_message(const struct ir_canvas *c, const char *title, int 
  * measured on a guest frame of a stock question. */
 #define IR_DIALOG_MAX 3
 #define IR_DIALOG_BAR 175       /* the silver bar's top */
-IR_SKY_FN void ir_dialog(const struct ir_canvas *c, const char *title, const char *text,
-                         const struct ui_hint *choice, int n, int sel)
+#define IR_DIALOG_CHIP_H IR_OSOS_BAR_WHITE_WELL_LEFTCAP_H
+/* Draw the dialog with the blue pill smoothly positioned at pos_x256
+ * (fixed-point slot index, 256 per option from choice[n-1] left to choice[0]
+ * right). Subtle rubber-band clamp past either end matches iPod/RepriseOS. */
+IR_SKY_FN void ir_dialog_at(const struct ir_canvas *c, const char *title, const char *text,
+                            const struct ui_hint *choice, int n, int sel, int pos_x256)
 {
     static char head[3][IR_LINE_MAX], body[8][IR_LINE_MAX];
     const struct iridium_palette *pal = iridium_theme_current();
     const char *end = text + strlen(text), *stop = strchr(text, '\n');
-    int w[IR_DIALOG_MAX], wide = 0, pad = 32, y = 56;
+    int w[IR_DIALOG_MAX], left_x[IR_DIALOG_MAX], wide = 0, pad = 32, y = 56;
+    int dark = iridium_theme_is_dark();
+    /* Dark questions use the keyboard overlay at its native 80 px. Squashing
+     * that 80 px tray into the 58 px silver bar made the chrome look short. */
+    int bar = dark ? c->h - IR_OSOS_OVERLAY_H : IR_DIALOG_BAR;
 
     if (!stop)
         stop = end;
@@ -251,7 +257,7 @@ IR_SKY_FN void ir_dialog(const struct ir_canvas *c, const char *title, const cha
     while (*stop == '\n')
         stop++;
     int nb = ir_wrap(&UI_SMALL, stop, end, c->w - 44, body, 8), fits = 0, h = nh * 20 + 3;
-    while (fits < nb && fits < 8 && y + h <= IR_DIALOG_BAR - 5)
+    while (fits < nb && fits < 8 && y + h <= bar - 5)
         h += body[fits++][0] ? 16 : 7;
     if (fits < nb && fits > 0)
         ir_wrap_cut(body[fits - 1]);
@@ -265,9 +271,8 @@ IR_SKY_FN void ir_dialog(const struct ir_canvas *c, const char *title, const cha
     for (int i = 0; i < fits; y += body[i++][0] ? 16 : 7)
         ir_text(c, &UI_SMALL, 22, y, body[i], pal->ink, c->w - 44);
 
-    int dark = iridium_theme_is_dark();
     if (dark) {
-        ir_osos_slice3(c->px, c->w, c->h, 12, IR_DIALOG_BAR, c->w - 24, 58,
+        ir_osos_slice3(c->px, c->w, c->h, 12, bar, c->w - 24, IR_OSOS_OVERLAY_H,
                        IR_OSOS_OVERLAY_CAP, IR_OSOS_OVERLAY_H,
                        IR_OSOS_OVERLAY_L, IR_OSOS_OVERLAY_L_A,
                        IR_OSOS_OVERLAY_M, IR_OSOS_OVERLAY_M_A,
@@ -283,21 +288,73 @@ IR_SKY_FN void ir_dialog(const struct ir_canvas *c, const char *title, const cha
         IR_SKY_IMAGE(c, c->w - 12 - IR_SKY_DIALOG_R_W, IR_DIALOG_BAR, DIALOG_R);
     }
 
-    for (int i = 0; i < n; i++)
-        wide += w[i] = ir_text_width(&UI_TITLE, choice[i].label) + pad;
-    if (wide > c->w - 44) {         /* long names: closer together */
+    int glyphs = 1;
+    for (int i = 0; i < n; i++) {
+        int gw = 0;
+        if (choice[i].glyph >= 0 && choice[i].glyph < UG_COUNT)
+            gw = ir_glyph_w(choice[i].glyph, &UI_TITLE) + 5;
+        wide += w[i] = gw + ir_text_width(&UI_TITLE, choice[i].label) + pad;
+    }
+    if (wide > c->w - 44) {         /* long names: drop glyphs, then close up */
+        glyphs = 0;
+        wide = 0;
         for (int i = 0; i < n; i++)
-            w[i] -= 18;
-        wide -= 18 * n;
+            wide += w[i] = ir_text_width(&UI_TITLE, choice[i].label) + pad;
+        if (wide > c->w - 44) {
+            for (int i = 0; i < n; i++)
+                w[i] -= 18;
+            wide -= 18 * n;
+        }
     }
-    int x = (c->w - wide) / 2;
-    int opt_y = IR_DIALOG_BAR + (dark ? 16 : 13);
-    ir_osos_option_themed(c->px, c->w, c->h, x, opt_y, wide, 0, dark);
+    int x0 = (c->w - wide) / 2, x = x0;
+    int tray_h = dark ? IR_OSOS_OVERLAY_H : IR_SKY_DIALOG_M_H;
+    int opt_y = bar + (tray_h - IR_DIALOG_CHIP_H) / 2;
+    int baseline = opt_y + (IR_DIALOG_CHIP_H - UI_TITLE.height) / 2 + UI_TITLE.ascent;
+    for (int i = n - 1; i >= 0; i--) {
+        left_x[i] = x;
+        x += w[i];
+    }
+    ir_osos_option_themed(c->px, c->w, c->h, x0, opt_y, wide, 0, dark);
+    if (n > 0) {
+        int max_pos = (n - 1) << 8;
+        int px = left_x[sel], pw = w[sel];
+        if (pos_x256 < 0) {
+            px = left_x[0] + (pos_x256 * 3) / 256;
+            pw = w[0];
+        } else if (pos_x256 > max_pos) {
+            px = left_x[n - 1] + ((pos_x256 - max_pos) * 3) / 256;
+            pw = w[n - 1];
+        } else if (n > 1) {
+            int i0 = pos_x256 >> 8;
+            int i1 = i0 + 1 < n ? i0 + 1 : i0;
+            int frac = pos_x256 & 0xff;
+            px = left_x[i0] + ((left_x[i1] - left_x[i0]) * frac) / 256;
+            pw = w[i0] + ((w[i1] - w[i0]) * frac) / 256;
+        }
+        /* Clamp rubber-band pill inside the silver tray. */
+        if (px < 14) px = 14;
+        if (px + pw > c->w - 14) px = c->w - 14 - pw;
+        ir_osos_option_themed(c->px, c->w, c->h, px, opt_y, pw, 1, dark);
+    }
+    x = x0;
     for (int i = n - 1; i >= 0; x += w[i--]) {
-        if (i == sel)
-            ir_osos_option_themed(c->px, c->w, c->h, x, opt_y, w[i], 1, dark);
-        ir_text_centred(c, &UI_TITLE, x + w[i] / 2, opt_y + (dark ? 17 : 19), choice[i].label, 0xFFFFFFu, w[i] - 4);
+        int gw = 0;
+        if (glyphs && choice[i].glyph >= 0 && choice[i].glyph < UG_COUNT)
+            gw = ir_glyph_w(choice[i].glyph, &UI_TITLE) + 5;
+        int tw = ir_text_width(&UI_TITLE, choice[i].label);
+        int tx = x + (w[i] - gw - tw) / 2;
+        if (glyphs && choice[i].glyph >= 0 && choice[i].glyph < UG_COUNT) {
+            ir_glyph_draw(c, choice[i].glyph, tx, baseline, &UI_TITLE, 0xFFFFFFu);
+            tx += gw;
+        }
+        ir_text(c, &UI_TITLE, tx, baseline, choice[i].label, 0xFFFFFFu, tw + 4);
     }
+}
+
+IR_SKY_FN void ir_dialog(const struct ir_canvas *c, const char *title, const char *text,
+                         const struct ui_hint *choice, int n, int sel)
+{
+    ir_dialog_at(c, title, text, choice, n, sel, sel << 8);
 }
 
 /* The choice a turn of the wheel lights next: forward goes to the right, and
@@ -459,6 +516,54 @@ IR_SKY_FN void ir_progress_draw(const struct ir_canvas *c, const char *title,
                                 const struct ir_progress *g, long long now_ms)
 {
     ir_sky_working(c, title, g->doing, g->detail[0] ? g->detail : NULL, g->pct, (int)(now_ms / 120));
+}
+
+/* Native iPod Classic / RepriseOS Screen Lock tumbler page at 320x240, using
+ * LockScreen_Padlock_Image (116x165), LockScreen_TumblerBgnd_Image (182x57),
+ * and LockScreen_TumblerFocus_Image (26x54). Coordinates measured from
+ * docs/evidence/2026-12-23-screen-lock-re/screen-lock-new.png. */
+IR_SKY_FN void ir_sky_lock(const struct ir_canvas *c, const char *title,
+                           const char digits[4], int slot,
+                           const char *prompt, const char *sub)
+{
+    ir_sky_page(c, title && title[0] ? title : "Screen Lock");
+    IR_SKY_IMAGE(c, 19, 22, LOCK_PAD);
+    IR_SKY_IMAGE(c, 127, 105, LOCK_TUMBLER);
+    if (slot >= 0 && slot < 4)
+        IR_SKY_IMAGE(c, 144 + slot * 40, 107, LOCK_FOCUS);
+    for (int i = 0; i < 4; i++) {
+        char s[2] = { digits ? digits[i] : '0', 0 };
+        ir_text_centred(c, &UI_HEAD, 157 + i * 40, 140, s, 0xFFFFFFu, 26);
+    }
+    if (prompt && prompt[0])
+        ir_text_centred(c, &UI_HEAD, c->w / 2, 212, prompt, 0xFFFFFFu, c->w - 24);
+    if (sub && sub[0])
+        ir_text_centred(c, &UI_SMALL, c->w / 2, 231, sub, 0xD8D8D8u, c->w - 16);
+}
+
+/* The Hold padlock over a host screen. The picture is dimmed to half and the
+ * iPod's own lock artwork is drawn centred at about a third of the screen
+ * height. Callers save the canvas first when it must stay unchanged. */
+IR_SKY_FN void ir_sky_padlock(const struct ir_canvas *c)
+{
+    for (int i = 0; i < c->w * c->h; i++)
+        c->px[i] = (c->px[i] >> 1) & 0x7f7f7f7fu;
+    int h = c->h / 3;
+    if (h < 40) h = 40;
+    if (h > IR_SKY_LOCK_PAD_H) h = IR_SKY_LOCK_PAD_H;
+    int w = h * IR_SKY_LOCK_PAD_W / IR_SKY_LOCK_PAD_H;
+    int x0 = (c->w - w) / 2, y0 = (c->h - h) / 2;
+    for (int dy = 0; dy < h; dy++) {
+        for (int dx = 0; dx < w; dx++) {
+            int sx = dx * IR_SKY_LOCK_PAD_W / w;
+            int sy = dy * IR_SKY_LOCK_PAD_H / h;
+            int si = sy * IR_SKY_LOCK_PAD_W + sx;
+            unsigned a = IR_SKY_LOCK_PAD_A[si];
+            if (a)
+                ir_osos_blend(c->px, c->w, c->h, x0 + dx, y0 + dy,
+                              ir_osos_rgb565(IR_SKY_LOCK_PAD[si]), a);
+        }
+    }
 }
 
 #endif

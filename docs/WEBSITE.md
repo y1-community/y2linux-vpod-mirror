@@ -1,0 +1,111 @@
+# The website
+
+`www/` is what <https://ryan-specter.github.io/y2linux-vpod/> shows. `.github/workflows/pages.yml`
+publishes it whenever `main` on GitHub gets a change below `www/`. There is no build service and no
+library: plain pages, one stylesheet, one script.
+
+## Who it is for
+
+Somebody who once loved an iPod and has never opened a terminal. Every page tells a story in the
+words such a person would use. Technical words belong on `/developers/`, on `/how-it-was-built/`
+(the engineering deep dive) and on `/progress/` where a result needs them. The rest of the main site
+and the firmware mini-sites stay novice-friendly. A sentence that would not be said aloud to a
+friend is rewritten.
+
+## The look
+
+The old iPod posters: one loud flat colour per scene, black type set very large, and white kept
+for the player. Its white cable leaves the player on the first screen, runs down the page and ends
+in the plug where the computer comes in. No cards, shadows, badges, small capitals above headlines
+or dark/light switch: the colours are the identity. Every page opens in its own way (a screen that
+runs off the page, one that comes in from the left, one that rises from below), so no two feel alike.
+
+The click wheel on the first page works, with a finger, a mouse or the arrow keys. It walks through
+real pictures, listed in `www/assets/wheel/walk.js`.
+
+## Changing something
+
+| To change | Edit |
+|---|---|
+| Words or pictures of the first page | `tools/site/home.html` |
+| Words or pictures of any other page | `tools/site/pages.py` |
+| Every button, every menu, everyday tasks | `tools/site/guides.py` |
+| The links on top and at the end | `tools/site/gen.py` |
+| What works, what doesn't, known problems | one row in `tools/site/progress.tsv` |
+| Colours, type, layout | `www/shared/poster.css` |
+| The wheel | `www/shared/wheel.js`, `www/assets/wheel/walk.js` |
+| The silver player | `tools/site/y2.py` makes `www/assets/y2.webp`; `y2()` in `tools/site/pages.py` puts a screen into it |
+
+Then run `python3 tools/site/gen.py` and `tools/site-check`, look at the pages at 1280 and 390
+pixels wide, and use the wheel once with the keyboard. `gen.py` also writes `www/sitemap.xml` and
+`www/robots.txt`. `python3 tools/site/mini-sites.py` rebuilds the firmware mini-sites under
+`local/release/repos/`. `www/**/index.html` is written by the generator; a change made there by hand
+is lost.
+
+## What may be said and shown
+
+- A feature is described as working only if a note in `docs/evidence/` says so: what the project's owner does with
+  their own Y2 first, then what other owners report in public, then our own recordings. A newer report beats an
+  older one, and the test bench never proves a player. `/progress/` says so for every feature,
+  and it is the only page that does: other pages link to `/progress/` or `/progress/#limits` (the known problems)
+  and don't repeat states, dates or limits. A guide may warn of a known problem at the step where the reader
+  would run into it. Such a warning is written with `warn('feature', ...)` in `tools/site/pages.py`: it asks
+  the tracker, and it goes by itself when the feature's row says "Works on the Y2".
+- The site says plainly that vPod is an iPod Classic emulator and that Iridium is the Linux distribution
+  forked from Y2Linux that it runs on. Keep those two definitions near the top of the home page and in
+  the footer and mini-site copy so searches for an iPod Classic emulator find the project.
+- Every firmware page, first-evening guide and story that explains the Quick Menu names the buttons as
+  **Menu/Back + Select/OK**, says it works at any time on every firmware, and says Bluetooth, Wi-Fi and
+  Audio Output settings are in it. Rockbox, PodBox and RockPod pages and mini-sites also say that the
+  Bluetooth and Wi-Fi Rockbox add-ons are a work in progress. The Rockbox first evening covers USB file
+  copying without iTunes, themes from themes.rockbox.org and hidden folders on Mac and Linux.
+- No download is offered until there is a public package.
+- The player on the pages is the silver Y2 itself, never a drawing. Its wheel carries the symbols printed on the real one.
+- No page says or shows that jumping inside a film works, in any firmware, until the row "Jump to another place in a
+  film" says so. Rockbox and RockPod play films; RepriseOS stutters.
+- The microSD card goes in last: take it out, install, let the player start, read what happens to the card, put it in.
+  Every guide says it with `card_out()` and `card_in()` in `pages.py`, with the picture of a card in two parts. The
+  sizes stand once, in `CARD_SIZES`, and follow the set-up program.
+- Iridium's set-up and screens are in English only. The iPod's own Language page comes after the set-up, when the
+  iPod starts for the first time, and pictures and steps stand in that order.
+- FM radio and voice recording are not supported yet. Every page that comes near them says so and links to `ipod-classic/#not-yet`.
+- Pictures come from the running software. Those in `www/assets/wheel/` are RepriseOS 0.5.5 on the
+  test bench, 320x240, on 23 December 2026, with a library of public-domain titles whose covers were
+  drawn for this purpose. `y2-connected.png` and `radio.png` were read from the player's own panel.
+  Those in `www/assets/guide/` are Rockbox 4.0, RepriseOS 0.5.5 and Iridium's own pages in the VM on
+  26 December 2026, with the same kind of library and made-up names for networks, headphones and playlists;
+  `os-connected.png` and `os-syncing.png` there were read from the player's own panel.
+- No address, password, file path or owner's name in a picture or on a page. Ryan Specter is named
+  as the developer.
+- `/credits/` says who made what we stand on and agrees with `licenses/THIRD-PARTY.md`. Nobody
+  removes a credit.
+
+
+## The progress tracker
+
+`/progress/` is made from `tools/site/progress.tsv`: one row per feature, eight columns, explained at the top of
+the file. Whoever tests something changes the row, not the page:
+
+1. Write a note next to the picture, recording or log in `docs/evidence/YYYY-MM-DD-topic/`, name the picture in it, and
+   commit it. GitHub gets the notes, not new pictures, so the page links to the note.
+2. Change the row: state, date, how it was seen, the note, and what is missing, in words for somebody who only owns the player.
+3. Run `python3 tools/site/progress.py`, then `python3 tools/site/gen.py`, and commit both.
+
+There are four states. *Works on the Y2* needs somebody who uses it on their own Y2 (`owner`, `public`), or a camera, a
+microphone or the computer at the other end; look at the picture yourself. An owner's report goes into a note under
+`docs/evidence/` with its date, what was done, the firmware and the result, without a name or a quote. *Works in part* also covers what only a copy of the player's own screen shows. *Known problem*
+rows become the list at `#limits`. *Not checked on the Y2 yet* covers everything that has only run on the bench or
+isn't built. `To map: ...` in the last column puts a feature under "Still to be mapped out". The check refuses a row
+without proof, with a missing or uncommitted note, or with a claim its proof doesn't carry.
+`python3 tools/site/progress.py --test` tries it with bad rows.
+
+## Comparison pages
+
+- `/classy/` compares Classy, the GPLv3 Android launcher and firmware fork that recreates the iPod Classic look, with Iridium and vPod running real Apple, RepriseOS and Rockbox firmware. It keeps the narrative fair to both designs and explains that Classy does not run iPod firmware or the RepriseOS extension catalog.
+- `/cost/` compares the cost of an iPod Classic restomod (donor player, iFlash adapter, microSD card, battery, case, Bluetooth mod, pre-modded units and mail-in services) with an Innioasis Y2 plus free Iridium and vPod software. It has USD prices and hardcoded local prices for the US, UK, Germany, Canada, Australia and India, and calls out that the Y2 has integrated Bluetooth and Wi-Fi while no integrated Wi-Fi mod for the iPod Classic was found.
+- `/developers/` and `/repriseos/extensions/` document our own package folder `repriseOS-extensions/packages/`, the own catalog merged over the official RepriseOS catalog, Linux payloads inside extensions, Rockbox add-ons for `.rockbox*` profiles whose build has a plugin loader (PodBox 26.12.19 has none), Update Extensions (bridge op 40 and `iridium-install --update-all`) and the six preview repositories. `/developers/` also lists the three Y2 development paths (Android base, Linux base via Y2Linux, iPod Classic via Iridium + vPod), the four developer skills in `.agents/skills/` (`y2-ipod-firmware`, `y2-iridium-lab`, `y2-firmware-extensions`, `y2-firmware-release`), the upstream PR rule in `AGENTS.md` 2c and the Innioasis Updater listing link at <https://innioasis.app/developers.html>. Keep these aligned with `docs/DEVELOPERS.md` and the innioasis-updater `developers.html` page.
+
+## Firmware lists
+
+Every list of iPod Classic firmwares for the Innioasis Y2 puts the Rockbox forks (PodBox and RockPod) at the top, then RepriseOS (recommended), Rockbox (recommended), iPod classic, and Iridium Full at the bottom for developers and tinkerers. Each list says that these are iPod Classic firmwares available to install on a Y2 and that the project is for running your choice of iPod Classic firmware. The Rockbox page and the Rockbox mini-site say that Rockbox is the most feature-complete and stable Rockbox port for the Y2 because it runs the stable iPod Classic Rockbox firmware.
+- Prices on `/cost/` are illustrative hardcoded examples gathered on 23 December 2026. Update them in `tools/site/pages.py`; do not add em or en dashes to generated pages.

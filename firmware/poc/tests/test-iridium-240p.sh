@@ -137,6 +137,18 @@ static int check_message_fits(void)
            !memcmp(plain + 320 * IR_DIALOG_BAR, full + 320 * IR_DIALOG_BAR, 320 * (240 - IR_DIALOG_BAR) * 4);
 }
 
+/* Dialog toolbar: chip and scaled glyphs share one baseline with even inset. */
+static int check_dialog_toolbar_insets(void)
+{
+    int tray_h = IR_SKY_DIALOG_M_H, opt_y = IR_DIALOG_BAR + (tray_h - IR_DIALOG_CHIP_H) / 2;
+    int baseline = opt_y + (IR_DIALOG_CHIP_H - UI_TITLE.height) / 2 + UI_TITLE.ascent;
+    int gh = UI_TITLE.height > 1 ? UI_TITLE.height - 1 : UI_TITLE.height;
+    int glyph_top = baseline - UI_TITLE.ascent + 1, glyph_bot = glyph_top + gh;
+    int top = glyph_top - opt_y, bot = opt_y + IR_DIALOG_CHIP_H - glyph_bot;
+
+    return top >= 2 && bot >= 2 && top - bot >= -1 && top - bot <= 1;
+}
+
 /* First-use copy: a few short sentences, not a screen full. */
 static int check_setup_copy(void)
 {
@@ -150,25 +162,58 @@ static int check_setup_copy(void)
     return words <= 30;
 }
 
-/* Every character set has a Space key: two wheel-up stops from the first
- * character wrap to Space, and Select types it. */
+/* Put these keys in line for the page; "end" stands for a turn to the last key. */
+static void queue_keys(const int *keys, int n, int end)
+{
+    for (int i = 0; i < n; i++)
+        for (int k = keys[i] == end ? 12 : 1; k > 0; k--)
+            key_queue[key_q_count++] = keys[i] == end ? KEY_PAGEDOWN : keys[i];
+}
+
+/* Every set ends with the keys space, delete and Done, and the wheel stops there.
+ * The space key types a space twice; Next finishes the entry without adding one. */
 static int check_space_entry(struct panel *p, struct inputs *in)
 {
-    static const int keys[] = { KEY_UP, KEY_UP, KEY_ENTER, KEY_RIGHT };
+    enum { END = -1 };
+    static const int keys[] = { END, KEY_UP, KEY_UP, KEY_ENTER, END, KEY_UP, KEY_UP, KEY_ENTER, END, KEY_ENTER };
     for (int set = 0; set < IR_CHARSET_COUNT; set++) {
         char out[8] = "";
         key_q_head = 0;
         key_q_count = 0;
-        if (set) {
+        for (int i = 0; i < set; i++)       /* Play brings the next set */
             key_queue[key_q_count++] = KEY_PLAYPAUSE;
-        }
-        for (unsigned k = 0; k < sizeof keys / sizeof keys[0]; k++)
-            key_queue[key_q_count++] = keys[k];
+        queue_keys(keys, sizeof keys / sizeof keys[0], END);
         if (text_entry_ex(p, in, "Your name", NULL, out, sizeof out, 0, "") != 1 ||
-            strcmp(out, " ") != 0)
+            strcmp(out, "  ") != 0)
             return 0;
     }
     return 1;
+}
+
+/* Next confirms non-live text without typing a space. */
+static int check_next_finishes(struct panel *p, struct inputs *in)
+{
+    static const int keys[] = { KEY_ENTER, KEY_RIGHT };
+    char out[8] = "";
+    key_q_head = 0;
+    key_q_count = 0;
+    queue_keys(keys, sizeof keys / sizeof keys[0], 0);
+    return text_entry_ex(p, in, "Your name", NULL, out, sizeof out, 0, "") == 1 &&
+           strcmp(out, "A") == 0;
+}
+
+/* Name entry opens on ABC: Play is not needed, Center types a capital, then
+ * the strip returns to abc. Previous takes the last letter away. */
+static int check_name_caps(struct panel *p, struct inputs *in)
+{
+    enum { END = -1 };
+    static const int keys[] = { KEY_ENTER, KEY_ENTER, KEY_ENTER, KEY_LEFT, END, KEY_ENTER };
+    char out[8] = "";
+    key_q_head = 0;
+    key_q_count = 0;
+    queue_keys(keys, sizeof keys / sizeof keys[0], END);
+    return text_entry_ex(p, in, "Your name", NULL, out, sizeof out, 0, "") == 1 &&
+           strcmp(out, "Aa") == 0;
 }
 
 /* The next keys a page reads, so a page that waits for input can be drawn. */
@@ -178,6 +223,24 @@ static void press(int a, int b)
     key_queue[1] = b;
     key_q_head = 0;
     key_q_count = b ? 2 : 1;
+}
+
+/* The card: the iPod's share stops where the player's Linux system would get less than its
+ * minimum, and a card that gave it less before is left as it is. */
+static int check_card_share(struct panel *p, struct inputs *in)
+{
+    static const struct { long card, min; int top; } cards[] = {
+        {122000, 8192, 95}, {59600, 4096, 95}, {29800, 2048, 95}, {14900, 2048, 90},
+        {7600, 2048, 75}, {3700, 1850, 50},
+    };
+    for (size_t i = 0; i < sizeof cards / sizeof cards[0]; i++) {
+        int want = 90;
+        press(KEY_DOWN, KEY_ENTER);
+        if (system_min_mb(cards[i].card) != cards[i].min || space_top(cards[i].card, cards[i].min) != cards[i].top ||
+            space_page(p, in, cards[i].card, cards[i].min, &want, -1, -1) != 1 || want != cards[i].top)
+            return 0;
+    }
+    return 1;
 }
 
 /* Each firmware package lists its own update and no other firmware's. */
@@ -235,6 +298,14 @@ int main(int argc, char **argv)
         fprintf(stderr, "FAIL: the keyboard cannot type a space on every character set\n");
         return 1;
     }
+    if (!check_next_finishes(&p, &in)) {
+        fprintf(stderr, "FAIL: Next does not finish text entry without a space\n");
+        return 1;
+    }
+    if (!check_name_caps(&p, &in)) {
+        fprintf(stderr, "FAIL: name entry does not start on ABC and return to abc\n");
+        return 1;
+    }
     system_add("iPod", "Classic", "ipod");
     system_add("Rockbox", "Player", "rockbox");
     system_add("Linux", "Desktop", "linux");
@@ -266,7 +337,7 @@ int main(int argc, char **argv)
     dump(&p, dir, "conduit-onboarding");
     int share = 80;
     press(KEY_BACK, 0);
-    space_page(&p, &in, 122000, &share, 9500, 2048);
+    space_page(&p, &in, 122000, system_min_mb(122000), &share, 9500, 2048);
     dump(&p, dir, "conduit-space");
     press(KEY_BACK, 0);
     confirm_page(&p, &in, IR_SYM_SYNC, "Update RepriseOS",
@@ -275,8 +346,8 @@ int main(int argc, char **argv)
     press(KEY_BACK, 0);
     confirm_page(&p, &in, IR_SYM_CARD, "Set Up microSD Card",
                  "Set up this card?\n\n"
-                 "Everything on it is erased. Your Y2 restarts to prepare it, then you "
-                 "finish setting up your iPod.", "Erase and Restart");
+                 "Everything on it is erased. Your Y2 restarts now to prepare the card. "
+                 "Don't take the card out.", "Erase and Restart");
     dump(&p, dir, "conduit-erase");
     char typed[64] = "";
     press(KEY_BACK, KEY_BACK);
@@ -294,8 +365,42 @@ int main(int argc, char **argv)
         "Off while the iPod runs. Change it in Settings > Remote Access.\n");
     ui_present(&p);
     dump(&p, dir, "conduit-ssh");
+    struct ir_canvas einfo = ui_canvas();
+    extras_info_render(&einfo, "Spore Origins", "1.0", "vPod games", "44564480", "None",
+                       "installed", "Click-wheel game for your iPod. Grow your creature through tidepool stages and unlock new parts using the wheel.");
+    ui_present(&p);
+    dump(&p, dir, "conduit-extras-info");
     if (!check_message_fits()) {
         fprintf(stderr, "FAIL: a long message runs into the title bar or the buttons\n");
+        return 1;
+    }
+    if (!check_dialog_toolbar_insets()) {
+        fprintf(stderr, "FAIL: dialog toolbar chip/glyph vertical inset\n");
+        return 1;
+    }
+    if (!check_card_share(&p, &in)) {
+        fprintf(stderr, "FAIL: the card's Linux side gets less than its minimum\n");
+        return 1;
+    }
+    press(KEY_ENTER, 0);
+    share = 95;
+    space_page(&p, &in, 29800, system_min_mb(29800), &share, -1, -1);
+    dump(&p, dir, "conduit-card-share");
+    press(KEY_BACK, 0);
+    card_setup_wizard(&p, &in, 3700, 1);
+    dump(&p, dir, "conduit-card-too-small");
+    /* A one-choice alert: Menu/Back must not count as Select, or the question
+     * under a finished alert is answered by the dismiss key. */
+    message_render(&p, IR_SYM_DONE, "iPod", "You're all set");
+    press(KEY_BACK, 0);
+    if (page_wait(&in) != KEY_BACK) {
+        fprintf(stderr, "FAIL: Menu/Back on a one-choice alert did not return Back\n");
+        return 1;
+    }
+    message_render(&p, IR_SYM_DONE, "iPod", "You're all set");
+    press(KEY_ENTER, 0);
+    if (page_wait(&in) != KEY_ENTER) {
+        fprintf(stderr, "FAIL: Select on a one-choice alert did not return Enter\n");
         return 1;
     }
     /* A download as the tools report it: 1 MB a second, 6.4 of 21.5 MB in. */
@@ -334,6 +439,9 @@ int main(int argc, char **argv)
     menu_build(&m, SCREEN_GENERAL);
     menu_render(&p, &m, 0, -1, 0);
     dump(&p, dir, "conduit-general");
+    ir_sky_lock(&c, "Screen Lock", "1234", 1, "Enter Combination", NULL);
+    ui_present(&p);
+    dump(&p, dir, "conduit-lock");
     setenv("IRIDIUM_UPSCALE", "0", 1);
     menu_build(&m, SCREEN_HOME);
     menu_render(&p, &m, 0, -1, 0);
@@ -343,6 +451,11 @@ int main(int argc, char **argv)
 EOF
 cc -std=gnu99 -O2 -Wall -Wextra -D_FILE_OFFSET_BITS=64 -I"$poc" -I"$poc/../runner" \
     -o "$tmp/render" "$tmp/render.c" -lm -lpthread || fail "conduit render harness does not build"
+# Iridium's keyboard and the one for RepriseOS have the same keys.
+keyboard=$poc/../../repriseOS-extensions/extensions/better-keyboard
+cc -std=gnu99 -Wall -Wextra -Werror -I"$poc" -I"$keyboard" -I"$keyboard/../shared" -o "$tmp/charset" \
+    "$poc/tests/test-charset-shift.c" "$keyboard/sets.c" || fail "the check of the characters does not build"
+"$tmp/charset" || fail "Iridium's keyboard and Better Keyboard differ"
 mkdir -p "$tmp/conduit"
 IRIDIUM_STATE_DIR="$tmp/state" IRIDIUM_THEME=light "$tmp/render" "$tmp/conduit"
 # Dark, and the battery marks: charging keeps the level and adds the bolt,
@@ -524,7 +637,7 @@ esac
 STUB
 chmod 755 "$tmp/ytctl"
 mkdir -p "$tmp/youtube"
-IRIDIUM_YT_TEST="$tmp/youtube" IRIDIUM_YT_KEYS="dspppb" \
+IRIDIUM_YT_TEST="$tmp/youtube" IRIDIUM_YT_KEYS="dsppb" \
 IRIDIUM_YT_CTL="$tmp/ytctl" IRIDIUM_STATE_DIR="$tmp/state" \
 IRIDIUM_UPSCALE=1 IRIDIUM_ENHANCE=1 IRIDIUM_THEME=light \
     "$tmp/iridium-youtube" >/dev/null 2>&1 || fail "iridium-youtube render failed"
@@ -565,25 +678,16 @@ for f in light dark msg-light msg-dark wide; do
     [ -s "$tmp/panel-320/$f.ppm" ] || fail "no iridium-panel 320x240 frame $f"
 done
 [ -s "$tmp/quick/000.ppm" ] || fail "no Quick Menu frame"
-[ -s "$tmp/wifi/000.ppm" ] || fail "no Wi-Fi frame"
+[ -s "$tmp/wifi/001.ppm" ] || fail "no Wi-Fi frame"
 [ -s "$tmp/bluetooth/001.ppm" ] || fail "no Bluetooth list frame"
 [ -s "$tmp/youtube/000.ppm" ] || fail "no YouTube Music home frame"
-# Frames: 000-001 YouTube Music list (selection move), 002 abc, 003 ABC,
-# 004 123, 005 symbols, 006 list after cancel.
+# Frames: 000-001 YouTube Music list (selection move), then the search's keyboard:
+# 002 capitals, 003 digits and signs, 004 capitals again, 005 the list after Menu.
 for i in 002 003 004 005; do
-    [ -s "$tmp/youtube/$i.ppm" ] || fail "no character-set frame $i"
+    [ -s "$tmp/youtube/$i.ppm" ] || fail "no keyboard frame $i"
 done
-# Every character set (abc, ABC, 123, symbols) must redraw differently.
-python3 - "$tmp/youtube/002.ppm" "$tmp/youtube/003.ppm" \
-         "$tmp/youtube/004.ppm" "$tmp/youtube/005.ppm" <<'PY' || fail "character sets do not differ"
-import sys
-seen = set()
-for path in sys.argv[1:]:
-    raw = open(path, 'rb').read()
-    if raw in seen:
-        sys.exit('duplicate character-set frame: ' + path)
-    seen.add(raw)
-PY
+cmp -s "$tmp/youtube/002.ppm" "$tmp/youtube/003.ppm" && fail "Play does not bring the digits and signs"
+cmp -s "$tmp/youtube/003.ppm" "$tmp/youtube/004.ppm" && fail "Play does not bring the letters back"
 
 # 240p native (upscale off) must keep a 320x240 centre and black borders.
 python3 - "$tmp/conduit/conduit-home-upscale-off.ppm" <<'PY' || fail "upscale-off frame is not native 320x240 centred"
@@ -603,7 +707,8 @@ PY
 # Art tiles (Quick Menu, Wi-Fi, Bluetooth, YouTube Music): the tile's alpha 0
 # pixels hold stray white (top corners) and grey (left edge, row 78) in the
 # OSOS asset; composited through the mask they leave the sky untouched.
-python3 - "$tmp/quick/000.ppm" "$tmp/wifi/000.ppm" \
+# (Wi-Fi and Bluetooth begin with a working page; their list is picture 001.)
+python3 - "$tmp/quick/000.ppm" "$tmp/wifi/001.ppm" \
          "$tmp/bluetooth/001.ppm" "$tmp/youtube/000.ppm" <<'PY' || fail "art tile alpha edge is visible"
 import sys
 for path in sys.argv[1:]:

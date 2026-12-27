@@ -57,6 +57,8 @@ static int irq_level = -1, irq_calls;
 
 void usb_bridge_set_controller(const struct usb_bridge_controller *c) { ops = c; }
 void usb_bridge_guest_run(int run) { run_calls++; run_last = run; }
+static unsigned last_token;
+static unsigned want_token;
 void usb_bridge_ctrl_in(const uint8_t *data, uint32_t len)
 {
     ctrl_in_n++;
@@ -65,6 +67,24 @@ void usb_bridge_ctrl_in(const uint8_t *data, uint32_t len)
 }
 void usb_bridge_ctrl_ack(void) { ctrl_ack_n++; }
 void usb_bridge_ctrl_stall(void) { ctrl_stall_n++; }
+void usb_bridge_ctrl_in_tok(unsigned token, const uint8_t *data, uint32_t len)
+{
+    last_token = token;
+    assert(token == want_token);
+    usb_bridge_ctrl_in(data, len);
+}
+void usb_bridge_ctrl_ack_tok(unsigned token)
+{
+    last_token = token;
+    assert(token == want_token);
+    usb_bridge_ctrl_ack();
+}
+void usb_bridge_ctrl_stall_tok(unsigned token)
+{
+    last_token = token;
+    assert(token == want_token);
+    usb_bridge_ctrl_stall();
+}
 void usb_bridge_ep_write(int ep, uint8_t *data, uint32_t len, const uint32_t *chunks, int n)
 {
     assert(n == 1 && chunks[0] == len);
@@ -162,12 +182,15 @@ static void send_in(unsigned ep, uint32_t at, const void *bytes, uint32_t len)
     wr(DIEPCTL(ep), EPENA | (ep ? 64u : 0u));
 }
 
+static unsigned next_token;
 static void setup(uint8_t type, uint8_t req, uint16_t val, uint16_t len, int local)
 {
     uint8_t s[8] = { type, req, (uint8_t)val, (uint8_t)(val >> 8), 0, 0,
                      (uint8_t)len, (uint8_t)(len >> 8) };
 
-    ops->setup(s, NULL, 0, local);
+    want_token = ++next_token;
+    ops->setup(s, NULL, 0, local, want_token);
+    ops->service();
 }
 
 int main(void)
@@ -224,6 +247,7 @@ int main(void)
     assert(irq_level == 0);
     assert(dwc2_setups_delivered() == delivered);
     arm_ep0_out();
+    ops->service();
     assert(dwc2_setups_delivered() == delivered + 1);
     assert(mem[SETUP_AT] == 0x00 && mem[SETUP_AT + 1] == 5);
     assert(irq_level == 1);
@@ -264,6 +288,100 @@ int main(void)
     wr(DOEPINT(0), 0xffu);
     wr(DIEPINT(0), 0xffu);
     printf("read: two packets, one 100-byte answer\n");
+
+    /* A driver that serves IN before OUT in one interrupt pass (Rockbox's): it
+     * takes the data stage's completion and arms the status stage by clearing
+     * NAK on an endpoint that is still enabled, and only then reads endpoint 0
+     * OUT. A computer already has its answer by then and sends its next request
+     * at once. The runner hands requests over between the guest's register
+     * accesses, so that request must wait: seen together with the status
+     * packet's completion, the driver takes the request first and then finds a
+     * completion that belongs to no stage, and stops with a panic. */
+    {
+        const uint32_t cnak = 1u << 26, snak = 1u << 27, one_setup = 1u << 29 | 1u << 19 | 64u;
+        const int reads = ctrl_in_n, acks = ctrl_ack_n;    /* the checks below count from here */
+
+        delivered = dwc2_setups_delivered();
+        wr(DOEPDMA(0), EP0_SETUP_BUF);
+        wr(DOEPTSIZ(0), one_setup);
+        wr(DOEPCTL(0), rd(DOEPCTL(0)) | EPENA | snak);
+        setup(0x80, 6, 0x0100, 18, 0);
+        assert(rd(DOEPINT(0)) == 8u);           /* SETUP */
+        wr(DOEPINT(0), 8u);
+        wr(DOEPDMA(0), EP0_SETUP_BUF);          /* armed again for the next one */
+        wr(DOEPTSIZ(0), one_setup);
+        wr(DOEPCTL(0), rd(DOEPCTL(0)) | EPENA | snak);
+        send_in(0, 0x2000, dev_desc, sizeof dev_desc);
+        setup(0x80, 6, 0x0303, 2, 0);           /* the computer's next question */
+        assert(rd(DIEPINT(0)) == XFERCOMP);     /* the interrupt pass: IN first ... */
+        ops->service();
+        wr(DIEPINT(0), XFERCOMP);
+        ops->service();
+        wr(DOEPCTL(0), rd(DOEPCTL(0)) | cnak);  /* ... arms the status stage ... */
+        ops->service();
+        assert(rd(DOEPINT(0)) == XFERCOMP);     /* ... and sees the status alone */
+        assert(dwc2_setups_delivered() == delivered + 1);
+        wr(DOEPINT(0), XFERCOMP);
+        ops->service();
+        assert(dwc2_setups_delivered() == delivered + 2);
+        assert(rd(DOEPINT(0)) == 8u && mem[SETUP_AT + 2] == 3 && mem[SETUP_AT + 6] == 2);
+        wr(DOEPINT(0), 8u);
+        send_in(0, 0x2000, "\x34\x03", 2);
+        wr(DIEPINT(0), XFERCOMP);
+        wr(DOEPINT(0), XFERCOMP);
+
+        /* The same for a request without data: its status goes IN, and the next
+         * request waits until the driver has taken that completion. */
+        setup(0x00, 9, 1, 0, 0);
+        wr(DOEPINT(0), 8u);
+        send_in(0, 0x2000, NULL, 0);
+        delivered = dwc2_setups_delivered();
+        setup(0x80, 6, 0x0303, 2, 0);
+        assert(rd(DIEPINT(0)) == XFERCOMP && dwc2_setups_delivered() == delivered);
+        wr(DIEPINT(0), XFERCOMP);
+        ops->service();
+        assert(rd(DOEPINT(0)) == 8u && dwc2_setups_delivered() == delivered + 1);
+        wr(DOEPINT(0), 8u);
+        send_in(0, 0x2000, "\x34\x03", 2);
+        wr(DIEPINT(0), XFERCOMP);
+        wr(DOEPINT(0), XFERCOMP);
+        ctrl_in_n = reads;
+        ctrl_ack_n = acks;
+        printf("next request: held until the guest has taken the last completion\n");
+    }
+
+    /* RepriseOS/OSOS leave endpoint 0 OUT armed from the SETUP handler and do
+     * not re-arm it after a multi-packet read before the status arrives. The
+     * 149-byte configuration descriptor is followed by the host's local power
+     * request and SET_CONFIGURATION. The status must go into the existing arm,
+     * and the next SETUP must follow once the guest has cleared it
+     * (measured on the Y2: SET_CONFIGURATION waited for the 5 s host timeout). */
+    {
+        static uint8_t longcfg[149];
+        unsigned before;
+
+        for (i = 0; i < (int)sizeof longcfg; i++)
+            longcfg[i] = (uint8_t)(i * 3 + 1);
+        setup(0x80, 6, 0x0200, 149, 0);
+        wr(DOEPINT(0), 0xffu);
+        arm_ep0_out();                   /* the setup handler's existing arm */
+        wr(DOEPINT(0), 0xffu);
+        send_in(0, 0x2000, longcfg, 64);
+        send_in(0, 0x2100, longcfg + 64, 64);
+        send_in(0, 0x2200, longcfg + 128, 21);
+        assert(ctrl_in_n == 3 && ctrl_in_len == 149 &&
+               !memcmp(ctrl_in_data, longcfg, sizeof longcfg));
+        assert(rd(DOEPINT(0)) & XFERCOMP); /* status into the existing arm */
+        wr(DOEPINT(0), 0xffu);           /* guest handles the status */
+        wr(DIEPINT(0), 0xffu);
+        before = dwc2_setups_delivered();
+        setup(0x00, 5, 2, 0, 1);         /* bridge's next request */
+        assert(dwc2_setups_delivered() == before + 1);
+        assert(mem[SETUP_AT] == 0x00 && mem[SETUP_AT + 1] == 5);
+        send_in(0, 0x2000, NULL, 0);     /* guest acknowledges it */
+        wr(DIEPINT(0), 0xffu);
+    }
+    printf("read: status sent into existing EP0 arm; next SETUP delivered\n");
 
     /* SET_CONFIGURATION: no data stage, the guest's status is the answer. */
     setup(0x00, 9, 1, 0, 0);

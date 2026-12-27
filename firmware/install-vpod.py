@@ -62,6 +62,11 @@ sys.path.insert(0, str(POC))
 import rockbox_plugins  # noqa: E402  (the radio menu plugins for Rockbox)
 import radio_firmware  # noqa: E402  (the owner's radio firmware, checked)
 CACHE = HERE / ".cache"
+# Our own RepriseOS extensions, Linux payloads and Rockbox add-ons, packed in
+# the repository. Every first-install image carries this copy under
+# /data/podium/own-extensions so the device works offline and can still fetch
+# newer ones from the repository.
+OWN_PACKAGES = HERE.parent / "repriseOS-extensions" / "packages"
 
 # Kernel modules this installer stages, by build output name -> player path.
 # This is the one authoritative list. build-modules.sh builds these ten and
@@ -108,11 +113,10 @@ BUILT = [
     (POC / "podium-youtube", "usr/bin/podium-youtube", 0o755),
     (POC / "podium-ytauth", "usr/bin/podium-ytauth", 0o755),
     (POC / "podium-games", "usr/bin/podium-games", 0o755),
-    (POC / "iridium-games", "usr/bin/iridium-games", 0o755),
-    # The Get Games catalogs: without them the guest's Get Games page reads
-    # "No catalog" (seen on the Y2 2026-12-21, /usr/share/iridium absent).
+    # What Extras and Get More... offer: the click-wheel games (tools/games-catalog)
+    # and RepriseOS's own list of games and apps, for a player without a network.
     (POC / "games" / "catalog-clickwheel.tsv", "usr/share/iridium/games/catalog-clickwheel.tsv", 0o644),
-    (POC / "games" / "catalog-reprise.tsv", "usr/share/iridium/games/catalog-reprise.tsv", 0o644),
+    (POC / "games" / "homebrew.json", "usr/share/iridium/games/homebrew.json", 0o644),
     (POC / "podium-wireless", "usr/bin/podium-wireless", 0o755),
     (POC / "podium-wireless-tap.so", "usr/lib/podium-wireless-tap.so", 0o755),
     (POC / "podium-drive", "usr/bin/podium-drive", 0o755),
@@ -139,6 +143,13 @@ BUILT = [
     (POC / "iridium-screenshot", "usr/bin/iridium-screenshot", 0o755),
     (POC / "iridium-keychain", "usr/bin/iridium-keychain", 0o755),
     (POC / "iridium-profile", "usr/bin/iridium-profile", 0o755),
+    # Developer-only on-the-fly flavour switch (also the hidden Developer >
+    # Flavour row); it rewrites the experience contract and onboarding markers.
+    (POC / "iridium-flavour", "usr/bin/iridium-flavour", 0o755),
+    # Known-good iPod_Control/Device/Preferences; iridium-profile seeds it when
+    # the file is missing, empty or all zeros (RepriseOS then asks for the
+    # language at every start).
+    (POC / "Preferences.seed", "usr/share/iridium/Preferences.seed", 0o644),
     (POC / "iridium-time-sync", "usr/bin/iridium-time-sync", 0o755),
     (POC / "iridium-ctld", "usr/bin/iridium-ctld", 0o755),
     (POC / "iridium-vncd", "usr/bin/iridium-vncd", 0o755),
@@ -147,6 +158,9 @@ BUILT = [
     (POC / "iridium-tweaks", "usr/bin/iridium-tweaks", 0o755),
     (POC / "iridium-rbroot", "usr/bin/iridium-rbroot", 0o755),
     (POC / "iridium-rbupdate", "usr/bin/iridium-rbupdate", 0o755),
+    (POC / "iridium-rbensure", "usr/bin/iridium-rbensure", 0o755),
+    (POC / "iridium-rockbox-addons", "usr/bin/iridium-rockbox-addons", 0o755),
+    (POC / "iridium-colourway", "usr/bin/iridium-colourway", 0o755),
     (POC / "iridium-fetch", "usr/bin/iridium-fetch", 0o755),
     # One installer for games, apps and extensions (Extras in RepriseOS and
     # Iridium's own menus both call it).
@@ -213,12 +227,28 @@ OPTIONAL = [
 def staged_files() -> list[tuple[Path, str, int]]:
     """Every file to stage: BUILT, plus each OPTIONAL entry that exists."""
     files = BUILT + [entry for entry in OPTIONAL if entry[0].exists()]
+    if OWN_PACKAGES.is_dir():
+        for src in sorted(OWN_PACKAGES.rglob("*")):
+            if not src.is_file():
+                continue
+            rel = src.relative_to(OWN_PACKAGES).as_posix()
+            mode = 0o755 if src.suffix == ".rock" else 0o644
+            files.append((src, f"data/podium/own-extensions/{rel}", mode))
     ident = HERE / "guest" / "classic-2.0.5" / "identity"
     for name, rel in (("real-identity.env", "data/podium/real-identity"),
                       ("SysInfo", "data/podium/real/SysInfo"),
                       ("SysInfoExtended", "data/podium/real/SysInfoExtended")):
         if (ident / name).is_file():
             files.append((ident / name, rel, 0o644))
+    # Since 2026.12 yt-dlp's ARM release is a PyInstaller onedir bundle: the
+    # executable needs its _internal folder beside it, or it fails to start.
+    ytdlp_internal = CACHE / "media-tools" / "yt-dlp_internal"
+    if ytdlp_internal.is_dir():
+        for src in sorted(ytdlp_internal.rglob("*")):
+            if src.is_file():
+                mode = 0o755 if src.stat().st_mode & 0o111 else 0o644
+                rel = "data/podium/bin/_internal/" + src.relative_to(ytdlp_internal).as_posix()
+                files.append((src, rel, mode))
     return files
 
 
@@ -252,7 +282,7 @@ def stage_from_seed(stage: Path, seed_dir: Path) -> None:
         put(stage, f"data/podium/{rel}", src.read_bytes(), 0o644)
     ident_src = seed_dir / "guest/identity"
     if ident_src.is_file():
-        ident = ident_src.read_text().strip() or "video"
+        ident = ident_src.read_text().strip() or "classic65"
     else:
         ident = detect_ipsw_identity((seed_dir / "guest/firmware.bin").read_bytes())
     put(stage, "data/podium/guest/identity", f"{ident}\n".encode(), 0o644)
@@ -276,6 +306,8 @@ def stage_from_seed(stage: Path, seed_dir: Path) -> None:
 OSOS_HEADER = {0x800: "5.5G (2048-byte sectors)", 0x200: "5G (512-byte sectors)"}
 ROCKBOX_HEADER = 8          # rockbox.ipod: 4-byte checksum + 4-byte model tag
 ROCKBOX_MODEL = b"ipvd"     # the iPod Video's model tag
+# What each model adds to the checksum over its body, per model tag.
+ROCKBOX_MODEL_NUMBER = {b"ipvd": 5, b"ip6g": 71}
 # Test plugins for the vPod drive, one per Rockbox plugin API version
 # (firmware/.cache/wrapped/wrapped-*.rock). Rockbox Wrapped is installed into
 # a build's folder so a host can try installing an iPod Rockbox plugin over USB
@@ -343,6 +375,117 @@ def wrapped_asset(reference: bytes | None) -> bytes | None:
     return None
 
 
+# Our native Rockbox 4.0 (ipod6g ABI) add-ons. A build with the same plugin
+# header gets the native plugin; other ABIs get the tiny hypercall plugin
+# that opens the same host page (Bluetooth, Wi-Fi, Audio Output, YouTube
+# Music). Credits and Power Off have no fallback page.
+# Get Themes (themes.rock and the theme catalogue) is shelved on 26 Dec 2026:
+# it is not packaged, not listed and not staged on the player.
+ROCKBOX_NATIVE_ADDONS = ("wi-fi.rock", "bluetooth.rock", "youtube_music.rock",
+                         "credits.rock", "power_off.rock", "report_bug.rock",
+                         "better_keyboard.rock")
+ROCKBOX_GENERATED_FALLBACK = {"bluetooth.rock": 1, "wi-fi.rock": 2,
+                              "youtube_music.rock": 5, "report_bug.rock": 6}
+
+
+# Y2 colourway icons built by tools/y2-colourways from transparent front
+# renders (firmware/y2-colourways). The picker and volume icons read
+# /usr/share/iridium/y2-colourways/<name>/Y2.ico and Y2.icns.
+Y2_COLOURS_SRC = Path(__file__).resolve().parent / "y2-colourways"
+
+
+def stage_y2_colourways(stage: Path) -> None:
+    """Copy generated Y2 colourway icons to /usr/share/iridium/y2-colourways."""
+    catalog = Y2_COLOURS_SRC / "catalog.tsv"
+    if not catalog.is_file():
+        return
+    dest = "usr/share/iridium/y2-colourways"
+    put(stage, f"{dest}/catalog.tsv", catalog.read_bytes(), 0o644)
+    for line in catalog.read_text(encoding="utf-8").splitlines():
+        if not line.strip() or line.startswith("#"):
+            continue
+        cols = line.split("\t")
+        if len(cols) < 5:
+            continue
+        name, _, _, ico, icns = cols[:5]
+        ico_path = Y2_COLOURS_SRC / ico
+        icns_path = Y2_COLOURS_SRC / icns
+        picker = Y2_COLOURS_SRC / f"{name}.bin"
+        if ico_path.is_file():
+            put(stage, f"{dest}/{name}/Y2.ico", ico_path.read_bytes(), 0o644)
+        if icns_path.is_file():
+            put(stage, f"{dest}/{name}/Y2.icns", icns_path.read_bytes(), 0o644)
+        if picker.is_file():
+            put(stage, f"{dest}/{name}/picker.bin", picker.read_bytes(), 0o644)
+
+
+def stage_rockbox_addons(stage: Path, folder: str, reference: bytes | None) -> None:
+    """Put our bespoke Rockbox add-ons in one build's rocks/apps folder.
+
+    Native add-ons load only when the build's plugin header matches the
+    Rockbox 4.0 ABI they were built for. Other builds/forks get generated
+    hypercall plugins carrying their own plugin header for the same host
+    pages, plus Audio Output. ``reference`` is any plugin from the build (its header is the
+    build's ABI)."""
+    if not reference:
+        return
+    try:
+        ref = rockbox_plugins.header_of(reference)
+    except ValueError:
+        return
+    installed: set[str] = set()
+    for name in ROCKBOX_NATIVE_ADDONS:
+        # The packed copies in the repository, not rockbox-plugins/build: that
+        # folder is a local compile output, so a clean checkout has none and
+        # its packages lost Credits and Power Off.
+        src = OWN_PACKAGES / "rockbox" / name
+        if src.is_file():
+            built = src.read_bytes()
+            try:
+                if rockbox_plugins.header_of(built) == ref:
+                    put(stage, f"data/podium/disk/{folder}/rocks/apps/{name}", built, 0o644)
+                    installed.add(name)
+                    continue
+            except ValueError:
+                pass
+        page = ROCKBOX_GENERATED_FALLBACK.get(name)
+        if page is not None:
+            put(stage, f"data/podium/disk/{folder}/rocks/apps/{name}",
+                rockbox_plugins.build(reference, page), 0o644)
+            installed.add(name)
+    for name, page in rockbox_plugins.PLUGINS.items():
+        if name in installed:
+            continue
+        put(stage, f"data/podium/disk/{folder}/rocks/apps/{name}",
+            rockbox_plugins.build(reference, page), 0o644)
+
+
+def check_one_build(path: Path, z: zipfile.ZipFile, ipod: bytes) -> None:
+    """Stop when a Rockbox zip holds files of more than one build.
+
+    A codec only works with the firmware it was built with. Rockbox compares
+    interface numbers, and two builds can share those, so a mixed folder
+    starts, shows its menus and then skips every song without a message.
+    rockbox-info.txt is written with the build: it names the version, which
+    the firmware also carries, and the size of rockbox.ipod. The header holds
+    the sum of the body's bytes plus the model's number. iridium-rbensure
+    makes the same check on the player, without the sum.
+    """
+    body = ipod[ROCKBOX_HEADER:]
+    want = (sum(body) + ROCKBOX_MODEL_NUMBER[ipod[4:8]]) & 0xFFFFFFFF
+    if int.from_bytes(ipod[:4], "big") != want:
+        raise SystemExit(f"{path}: rockbox.ipod is damaged (its checksum is wrong)")
+    if ".rockbox/rockbox-info.txt" not in z.namelist():
+        raise SystemExit(f"{path}: no rockbox-info.txt, so nothing says which build its codecs belong to")
+    info = z.read(".rockbox/rockbox-info.txt").decode("ascii", "replace")
+    version = re.search(r"^Version: *(\S+)", info, re.M)
+    size = re.search(r"^Binary size: *(\d+)", info, re.M)
+    if (not version or version[1].encode() not in body
+            or not size or int(size[1]) != len(ipod)):
+        raise SystemExit(f"{path}: rockbox.ipod is not from the build in rockbox-info.txt "
+                         f"({version[1] if version else 'no version'}); its codecs would skip every song")
+
+
 def from_rockbox(path: Path, stage: Path, folder: str = ".rockbox",
                  model: bytes = ROCKBOX_MODEL) -> bytes:
     """Unpack the Rockbox zip's .rockbox folder into the staged vPod drive as
@@ -362,21 +505,31 @@ def from_rockbox(path: Path, stage: Path, folder: str = ".rockbox",
         ipod = z.read(".rockbox/rockbox.ipod")
         if ipod[4:8] != model:
             raise SystemExit(f"{path}: Rockbox build for {ipod[4:8]!r}, not {model!r}")
+        check_one_build(path, z, ipod)
         for info in z.infolist():
             if not info.filename.startswith(".rockbox/") or info.is_dir():
                 continue
             target = stage / "data/podium/disk" / folder / info.filename[len(".rockbox/"):]
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(z.read(info))
-        # Plugins that open the Linux radio menus (Plugins > Applications),
-        # with the header of a plugin of this same build.
-        # A build without plugins (some forks have none) gets none of
-        # these; its owner reaches the Quick Menu with Menu + Select.
+        # Plugins that open the Linux radio menus and add-on pages
+        # (Plugins > Applications), with the header of a plugin of this same
+        # build. Native add-ons are copied only when the build's plugin ABI
+        # matches; other forks get generated hypercall plugins for the same
+        # host pages. Builds without a plugin loader (PodBox 26.12.19) get
+        # none of these; their owner reaches the Quick Menu with Menu + Select.
         reference = next((z.read(i) for i in z.infolist()
                           if i.filename.startswith(".rockbox/rocks/apps/") and i.filename.endswith(".rock")), None)
-        for name, page in (rockbox_plugins.PLUGINS.items() if reference else ()):
-            put(stage, f"data/podium/disk/{folder}/rocks/apps/{name}",
-                rockbox_plugins.build(reference, page), 0o644)
+        stage_rockbox_addons(stage, folder, reference)
+        # RockPod ships Themify_2 but no config/default-config, so a fresh
+        # folder boots stock Rockbox. Select that bundled theme when the build
+        # has no config of its own; a build with config or default-config is
+        # left alone.
+        disk = stage / "data/podium/disk" / folder
+        theme = disk / "themes/Themify_2.cfg"
+        if (theme.is_file() and not (disk / "config.cfg").exists()
+                and not (disk / "default-config.cfg").exists()):
+            put(stage, f"data/podium/disk/{folder}/config.cfg", theme.read_bytes(), 0o644)
         wrapped = wrapped_asset(reference)
         if wrapped:
             put(stage, f"data/podium/disk/{folder}/rocks/apps/wrapped.rock", wrapped, 0o644)
@@ -517,6 +670,7 @@ def main() -> int:
             put(stage, "data/podium/guest/identity", f"{detect_ipsw_identity(firmware)}\n".encode(), 0o644)
             put(stage, "data/podium/rb/rockbox.bin", from_rockbox(args.rockbox, stage), 0o644)
         stage_rockbox_builds(stage, args.rockbox_build)
+        stage_y2_colourways(stage)
         for src, rel, mode in staged_files():
             put(stage, rel, src.read_bytes(), mode)
         stage_owner_key(stage, args.key)

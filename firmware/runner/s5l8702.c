@@ -19,6 +19,7 @@
 #endif
 
 #include "pmu_cable.h"
+#include "vpu.h"
 #include "s5l8702.h"
 #include "video_yuv.h"
 #include "dev.h"
@@ -34,6 +35,7 @@
 #include "hle.h"
 #include "image_patch.h"
 #include "media.h"
+#include "video.h"
 #include "jit.h"
 #include "machine.h"
 #include "privtrap.h"
@@ -349,6 +351,7 @@ static struct {
     uint64_t layer_hash;         /* visible UI layer pixels at the last compose */
     int      layer_hash_valid;   /* 0 when the video layer or a deferred frame needs a compose */
     uint64_t disp_write_us;      /* guest timestamp of the most recent DISP write */
+    uint64_t panel_sync_us;      /* guest time of the panel's next frame-sync edge */
 
     /* PL080 DMAC0/1 (8 channels each) + I2S0 (0x3CA00000) */
     struct pl080_ch dmac[2][8];
@@ -681,19 +684,20 @@ uint32_t s5l8702_dram_bytes(void) {
 }
 
 void s5l8702_guest_ranges(const uint32_t **starts, const uint32_t **ends, size_t *count) {
-    static uint32_t s_starts[7], s_ends[7];
+    static uint32_t s_starts[8], s_ends[8];
     uint32_t ram_sz = s5l8702_dram_bytes();
 
     s_starts[0] = 0x00000000u;           s_ends[0] = S5L_IRAM_SIZE;
     s_starts[1] = S5L_DRAM_BASE;         s_ends[1] = S5L_DRAM_BASE + ram_sz;
     s_starts[2] = S5L_IRAM_BASE;         s_ends[2] = S5L_IRAM_BASE + S5L_IRAM_SIZE;
-    s_starts[3] = S5L_IRAM_UNCACHED40;   s_ends[3] = S5L_IRAM_UNCACHED40 + S5L_IRAM_SIZE;
-    s_starts[4] = S5L_DRAM_UNCACHED48;   s_ends[4] = S5L_DRAM_UNCACHED48 + ram_sz;
-    s_starts[5] = S5L_IRAM_UNCACHED62;   s_ends[5] = S5L_IRAM_UNCACHED62 + S5L_IRAM_SIZE;
-    s_starts[6] = S5L_DRAM_UNCACHED88;   s_ends[6] = S5L_DRAM_UNCACHED88 + ram_sz;
+    s_starts[3] = 0x38000000u;           s_ends[3] = 0x40000000u;
+    s_starts[4] = S5L_IRAM_UNCACHED40;   s_ends[4] = S5L_IRAM_UNCACHED40 + S5L_IRAM_SIZE;
+    s_starts[5] = S5L_DRAM_UNCACHED48;   s_ends[5] = S5L_DRAM_UNCACHED48 + ram_sz;
+    s_starts[6] = S5L_IRAM_UNCACHED62;   s_ends[6] = S5L_IRAM_UNCACHED62 + S5L_IRAM_SIZE;
+    s_starts[7] = S5L_DRAM_UNCACHED88;   s_ends[7] = S5L_DRAM_UNCACHED88 + ram_sz;
     *starts = s_starts;
     *ends = s_ends;
-    *count = 7;
+    *count = 8;
 }
 
 static int map_fixed(uint32_t va, uint32_t size, int fd, off_t off, const char *what) {
@@ -718,13 +722,20 @@ static int map_fixed(uint32_t va, uint32_t size, int fd, off_t off, const char *
  * fall back to mmap, which the kernel places outside the guest window. */
 int s5l8702_reserve_peripherals(void) {
 #if defined(__linux__)
-    void *p = mmap((void *)(uintptr_t)0x38000000u, 0x08000000u, PROT_NONE,
-                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
+    static int reserved;
+    if (reserved) return 0;
+#ifdef MAP_FIXED_NOREPLACE
+    int flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE | MAP_NORESERVE;
+#else
+    int flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE;
+#endif
+    void *p = mmap((void *)(uintptr_t)0x38000000u, 0x08000000u, PROT_NONE, flags, -1, 0);
     if (p == MAP_FAILED) {
         fprintf(stderr, "s5l8702: cannot reserve peripheral window 0x38000000..0x40000000: %s\n",
                 strerror(errno));
         return -1;
     }
+    reserved = 1;
 #endif
     return 0;
 }
@@ -1235,39 +1246,40 @@ static const char *s5l_json_battery_field(const char *json, const char *key) {
     return b ? b + strlen(pattern) : NULL;
 }
 
+static int pmu_live_cable(void);     /* the cable, sampled every PMU_CABLE_POLL_US */
+
 static int s5l_host_battery(int *percent, char *state) {
     static char json[4096];
     char buf[64];
     const char *v, *path = getenv("PODIUM_POWER_JSON");
     int test_path = path && *path;
-    int cable = usb_bridge_cable();
+    /* The same sample OOCSTAT answers from. With a fresher one the edge ran
+     * ahead of the level by up to PMU_CABLE_POLL_US: a guest that reads
+     * OOCSTAT on the edge saw the old level, took a replug for "still out"
+     * and never started its USB again. */
+    int cable = pmu_live_cable();
 
     if (!test_path) path = "/run/y2/power.json";
     if (s5l_small_read(path, json, sizeof json) > 0) {
         v = s5l_json_battery_field(json, "percent");
         if (v && *v >= '0' && *v <= '9') {
             int pct = atoi(v);
-            char st = 'u';
-            if (!cable) {
-                st = 'u';
-            } else if ((v = s5l_json_battery_field(json, "full_latched")) &&
-                       !strncmp(v, "true", 4)) {
-                st = 'f';
-            } else if ((v = s5l_json_battery_field(json, "status"))) {
-                if (!strncmp(v, "\"Charging\"", 10)) st = 'c';
-                else if (!strncmp(v, "\"Full\"", 6)) st = 'f';
-                /* A cable in with the charger resting ("Not charging") is
-                 * external power without charge current: state 'r' keeps the
-                 * charger-status pin high and MBCS2 in HALT, so the guest
-                 * decides Charged/resting from the real signals. */
-                else if (!strncmp(v, "\"Not charging\"", 14)) st = 'r';
-            }
-            if (cable && st == 'u' &&
-                (v = s5l_json_battery_field(json, "charging")) &&
-                !strncmp(v, "true", 4))
-                st = 'c';
+            char st;
             if (pct < 0) pct = 0;
             if (pct > 100) pct = 100;
+            /* Classic charge UI 0x080498b8 returns Charged (3) when
+             * 0x082b3094 reads GPIO pin 92 high, and Charging (1) when it
+             * is low. Pin 92 follows batt_state 'c'. Charged is 100 % on a
+             * cable; below that a charge source stays 'c' so the guest
+             * draws the bolt, not the plug. shortcut: kernel Not charging
+             * below 100 % still reports charging, until the gauge itself
+             * holds Full until 100 %. */
+            if (!cable)
+                st = 'u';
+            else if (pct >= 100)
+                st = 'f';
+            else
+                st = 'c';
             *percent = pct;
             *state = st;
             return 0;
@@ -1279,13 +1291,7 @@ static int s5l_host_battery(int *percent, char *state) {
         int pct = atoi(buf);
         if (pct >= 0 && pct <= 100) {
             *percent = pct;
-            *state = !cable ? 'u' : (pct >= 100 ? 'f' : 'r');
-            if (cable && s5l_small_read("/sys/class/power_supply/BAT0/status",
-                                        buf, sizeof buf) > 0) {
-                if (!strncmp(buf, "Charging", 8)) *state = 'c';
-                else if (!strncmp(buf, "Full", 4)) *state = 'f';
-                else if (!strncmp(buf, "Not charging", 12)) *state = 'r';
-            }
+            *state = !cable ? 'u' : (pct >= 100 ? 'f' : 'c');
             return 0;
         }
     }
@@ -1297,20 +1303,32 @@ static int s5l_host_battery(int *percent, char *state) {
     return -1;
 }
 
-static void s5l_host_power_poll(void) {
+static int s5l_host_power_sync(void) {
     int pct;
     char st;
 
-    if (s5l_host_battery(&pct, &st) != 0)
-        return;
+    if (s5l_host_battery(&pct, &st) != 0) {
+        /* No gauge: the level stays as it is, but a cable that came back is
+         * external power again. Without this edge the guest's USB driver
+         * never learns of the replug and keeps its ejected disk. */
+        if (s5l.batt_state != 'u' || !pmu_live_cable())
+            return 0;
+        pct = s5l.batt_pct;
+        st = pct >= 100 ? 'f' : 'c';
+    }
     if (pct == s5l.batt_pct && st == s5l.batt_state)
-        return;
+        return 0;
     s5l.batt_pct = pct;
     s5l.batt_state = st;
-    pmu_update_battery();
     fprintf(stderr, "power: host battery %d %%, %s\n", pct,
             st == 'c' ? "charging" : st == 'f' ? "full" :
             st == 'r' ? "external, not charging" : "on battery");
+    return 1;
+}
+
+static void s5l_host_power_poll(void) {
+    if (s5l_host_power_sync())
+        pmu_update_battery();
 }
 
 /* Refresh PCF50635 battery ADC (0x55..0x57), MBCS1 (0x4b), MBCS2/3 and INT3 charger latches from batt_pct/state. */
@@ -1319,10 +1337,11 @@ static void pmu_update_battery(void) {
     s5l.pmu[0x55] = (uint8_t)((adc >> 2) & 0xffu);
     s5l.pmu[0x56] = 0;
     s5l.pmu[0x57] = (uint8_t)(0x80u | (adc & 3u));
-    /* Report USB power only (USBPRES|USBOK) rather than wall-adapter ADAPTOK,
-     * which puts the retail power manager into a full-screen charging lock.
-     * MBCS1 is the stored copy; a wall adapter gets USBOK without USBPRES so
-     * the battery icon can charge while OOCSTAT keeps the USB stack off. */
+    /* MBCS1 is USBPRES|USBOK plus bit 2. The guest's cable predicate at
+     * 0x082dbe0c tests bit 2; with only 0x03 the status bar never reads the
+     * charger pin (0x08085b10 / 0x080498c0), so percent can track while the
+     * bolt never appears. ADAPTOK stays clear so the retail manager does not
+     * enter a full-screen charging lock. OOCSTAT still owns the USB session. */
     s5l.pmu[0x4b] = pmu_mbcs1_power();
     /* MBCS2/MBCS3 carry the charger state machine: charging is USB_FAST with
      * ILIM, full is BAT_FULL with VLIM, and battery power is PLAY. External
@@ -1339,8 +1358,10 @@ static void pmu_update_battery(void) {
             s5l.pmu[0x04] |= 0x01u;    /* INT3.BATFULL */
         else if (s5l.batt_state == 'r' && (prev == 'c' || prev == 'f'))
             s5l.pmu[0x04] |= 0x02u;    /* INT3.CHGHALT */
+        else if (s5l.batt_state == 'c' && (prev == 'r' || prev == 'f'))
+            s5l.pmu[0x04] |= 0x10u;    /* INT3.USBLIMON: charge (re)started */
         s5l.charge_last = s5l.batt_state;
-        if (s5l.pmu[0x04] & 0x03u)
+        if (s5l.pmu[0x04] & 0x13u)
             pmu_int_pin_update();
     }
     /* The guest power task re-reads MBCS1 only on the PMU edge. A wall adapter
@@ -1546,6 +1567,11 @@ static void peripheral_reset(void) {
     s5l.vic[1].latch = -1;
     s5l.batt_pct = 100;
     s5l.batt_state = 'u';
+    /* Learn the host gauge before the boot cable edge is latched: a cable
+     * already connected at power-on must report charging, not a resting PMU
+     * whose INT2 edge the guest consumes before the first 1 s poll. */
+    (void)s5l_host_power_sync();
+    pmu_cable_state = -1;
     s5l.pmu[0x00] = 0x35;                /* PCF50635 device ID */
     s5l.pmu[0x12] = 0xe1u;               /* OOCSTAT: ONKEY|SYSOK|BATOK|TMPOK */
     s5l.pmu[0x87] = 0x02;                /* GPIOSTAT: hold switch off */
@@ -1563,7 +1589,7 @@ static void peripheral_reset(void) {
      * as the chip does, and the guest finds it set at boot. This does not by
      * itself explain the 0x22003b70 wfi park: a build without it and a build
      * with it both park, on the same disk. */
-    pmu_cable_state = pmu_vbus();
+    pmu_cable_state = pmu_charge_power();
     s5l.pmu[0x03] = pmu_latch_next(s5l.pmu[0x03], 0, pmu_cable_state);
     pmu_int_pin_update();
     fprintf(stderr, "pmu reset: 4b=%02x 12=%02x 03=%02x\n",
@@ -1701,7 +1727,13 @@ int s5l8702_load_image(const char *path, struct arm_cpu *cpu) {
     fclose(f);
 
     peripheral_reset();
-    memset(s5l.dram, 0, s5l.dram_size);
+    /* A brand-new memfd is already zeroed lazily by the kernel. Skipping the
+     * eager memset avoids faulting all 64-256 MiB up front, cutting cold-start
+     * time and host RAM pressure until the guest actually writes each page. */
+    static int dram_dirty;
+    if (dram_dirty)
+        memset(s5l.dram, 0, s5l.dram_size);
+    dram_dirty = 1;
     memset(s5l.iram, 0, S5L_IRAM_SIZE);
     memset(s5l.nor, 0xff, S5L_NOR_SIZE);
     populate_identity();
@@ -1847,7 +1879,7 @@ static void eic_update_levels(void) {
 static void pmu_int_pin_update(void) {
     int hold  = (s5l.pmu[0x85] & 0x02u) && !(s5l.pmu[0x86] & 0x02u);
     int cable = (s5l.pmu[0x03] & pmu_int2_any()) != 0u;
-    int charge = (s5l.pmu[0x04] & 0x03u) != 0u;
+    int charge = (s5l.pmu[0x04] & 0x13u) != 0u;   /* BATFULL|CHGHALT|USBLIMON */
     if (hold || cable || charge)
         s5l.eic[0x0acu / 4u] |= (1u << 3);
     else
@@ -1896,6 +1928,88 @@ int s5l8702_backlight_level(void) {
 
 int s5l8702_audio_active(void) {
     return cpu_guest_time_us() < s5l.audio_active_until_us;
+}
+
+/* Weak default so host tests that link this file without video.c still
+ * resolve the movie audio clock hook; video.c supplies the strong symbol. */
+__attribute__((weak)) void video_note_aac(const uint8_t *data, uint32_t len)
+{
+    (void)data; (void)len;
+}
+__attribute__((weak)) void video_note_vpu(void) { }
+/* Tests that link this file without vpu.c get a block that is always busy. */
+__attribute__((weak)) int vpu_submit(const struct vpu_job *job) { (void)job; return -1; }
+__attribute__((weak)) int vpu_finished(int *bad) { (void)bad; return 0; }
+__attribute__((weak)) void vpu_abort(void) { }
+
+/* VPOD_VPU=1: the video block decodes, so a film runs in the guest's own
+ * player, with its clock, pause, seeking and on-screen controls. Otherwise a
+ * trigger only reports a finished picture, and video.c plays the film on the
+ * host into the guest's video plane. */
+int s5l8702_vpu_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("VPOD_VPU"); on = e && *e == '1'; }
+    return on;
+}
+
+static int vpu_busy;                    /* a picture is with the decoder's thread */
+
+/* The picture whose three plane addresses stand at r. .y is NULL when any
+ * of them is not RAM. */
+static struct vpu_planes vpu_planes_at(const uint32_t *r, const struct vpu_job *j) {
+    uint32_t lines = (uint32_t)j->mb_h * 8u;
+    struct vpu_planes p = {
+        s5l8702_ram_ptr(r[0] & 0x0fffffffu, (uint32_t)j->y_stride * lines * 2u),
+        s5l8702_ram_ptr(r[1] & 0x0fffffffu, (uint32_t)j->c_stride * lines),
+        s5l8702_ram_ptr(r[2] & 0x0fffffffu, (uint32_t)j->c_stride * lines),
+    };
+    if (!p.cb || !p.cr) p.y = NULL;
+    return p;
+}
+
+/* Hand the picture the driver has described in the block's registers to the
+ * decoder. ctrl is the trigger word (slice count in bits 16..26). Returns 0
+ * when it is being decoded, -1 when the description makes no sense. */
+static int vpu_start(uint32_t ctrl) {
+    const uint32_t *r = s5l.vpu;
+    struct vpu_job j = {
+        .mb_w = (int)(r[0xe0u / 4u] & 0xffu), .mb_h = (int)(r[0xe0u / 4u] >> 8 & 0xffu),
+        .y_stride = (int)(r[0xe4u / 4u] & 0xffffu), .c_stride = (int)(r[0xe4u / 4u] >> 16),
+        .n_slices = (int)(ctrl >> 16 & 0x7ffu),
+    };
+    const uint8_t *desc;
+
+    if (!j.mb_w || !j.mb_h || j.y_stride < j.mb_w * 16 || j.c_stride < j.mb_w * 8 ||
+        j.n_slices < 1 || j.n_slices > VPU_MAX_SLICES)
+        return -1;
+    j.out[0] = vpu_planes_at(r + 0xccu / 4u, &j);
+    if (r[0x12cu / 4u] == 1u) j.out[1] = vpu_planes_at(r + 0x120u / 4u, &j);
+    desc = s5l8702_ram_ptr(r[0xdcu / 4u] & 0x0fffffffu, (uint32_t)j.n_slices * 32u);
+    if (!j.out[0].y || !desc) return -1;
+    /* Entries past the list hold old addresses: any picture will do there. */
+    for (int i = 0; i < VPU_MAX_REFS; i++) {
+        j.ref[i] = vpu_planes_at(r + 3 * i, &j);
+        if (!j.ref[i].y) j.ref[i] = i ? j.ref[0] : j.out[0];
+    }
+    for (int i = 0; i < j.n_slices; i++) {
+        uint32_t w[8];
+        memcpy(w, desc + 32 * i, sizeof w);
+        if (w[6] <= w[4] / 8u) return -1;
+        j.slice[i] = (struct vpu_slice){
+            .data = s5l8702_ram_ptr((w[5] & 0x0fffffffu) + w[4] / 8u, w[6] - w[4] / 8u),
+            .len = w[6] - w[4] / 8u, .bit = w[4] & 7u, .w0 = w[0], .w1 = w[1],
+        };
+        if (!j.slice[i].data) return -1;
+    }
+    return vpu_submit(&j);
+}
+
+/* The block has finished its picture: status (bit 0: decoded) and interrupt 35. */
+static void vpu_raise(uint32_t status) {
+    s5l.vpu[0xf0u / 4u] = status;
+    s5l.vpu[0xf4u / 4u] = 0u;
+    if (s5l.edgeic[1] & (1u << IRQ_VPU)) s5l.vic_raw[1] |= 1u << IRQ_VPU;
+    vic_update_levels();
 }
 
 /* Count of jobs the guest has posted to the audio DSP; the movie player
@@ -2080,6 +2194,100 @@ static void vic_write(int w, uint32_t off, uint32_t val) {
 
 /* ---------- CP15 (ARM926EJ-S) ---------- */
 
+/* Program code the guest has written since its last instruction-cache
+ * invalidation: address ranges in 32-byte lines. The host's instruction fetch
+ * does not see new code before its data-cache lines are cleaned and its
+ * instruction cache is invalidated at the address the code runs from. Without
+ * that, a new extension, hook or game can run stale words, which shows only on
+ * the player: a computer's translator reads guest code as data. */
+#define NEW_CODE_RANGES 16u
+static struct { uint32_t lo, hi; } s_new_code[NEW_CODE_RANGES];
+static unsigned s_new_codes;                    /* above NEW_CODE_RANGES: too many to list */
+
+/* Note the cleaned line at mva; neighbouring lines grow one range. */
+static void new_code_line(uint32_t mva) {
+    uint32_t lo = mva & ~31u, hi = lo + 32u;
+    unsigned n = s_new_codes;
+    if (n > NEW_CODE_RANGES) return;
+    if (n && lo >= s_new_code[n - 1u].lo && lo <= s_new_code[n - 1u].hi) {
+        if (hi > s_new_code[n - 1u].hi) s_new_code[n - 1u].hi = hi;
+        return;
+    }
+    if (n < NEW_CODE_RANGES) {
+        s_new_code[n].lo = lo;
+        s_new_code[n].hi = hi;
+    }
+    s_new_codes = n + 1u;
+}
+
+#ifdef __arm__
+/* One kernel call per 64 KB, so an address without memory ends only its own. */
+static void host_code_sync(uint32_t lo, uint32_t hi) {
+    while (lo < hi) {
+        uint32_t end = (lo | 0xffffu) + 1u;
+        if (end > hi || end == 0u) end = hi;
+        __builtin___clear_cache((char *)(uintptr_t)lo, (char *)(uintptr_t)end);
+        lo = end;
+    }
+}
+
+/* Synchronise the memory behind guest addresses lo..hi at every address the
+ * guest can run it from: the cached window and the live sections for DRAM,
+ * both windows for IRAM. lo..hi must be contiguous in memory. */
+static void guest_code_sync(uint32_t lo, uint32_t hi) {
+    const uint8_t *p = s5l8702_ram_ptr(lo, 4u);
+    uint32_t len = hi - lo, off;
+    if (!p) return;
+    if (p >= s5l.iram && p < s5l.iram + S5L_IRAM_SIZE) {
+        off = (uint32_t)(p - s5l.iram);
+        host_code_sync(off, off + len);
+        host_code_sync(S5L_IRAM_BASE + off, S5L_IRAM_BASE + off + len);
+        return;
+    }
+    off = (uint32_t)(p - s5l.dram);
+    host_code_sync(S5L_DRAM_BASE + off, S5L_DRAM_BASE + off + len);
+    for (int i = 0; i < s5l.n_alias; i++) {
+        uint32_t at = s5l.alias[i].pa - S5L_DRAM_BASE;
+        uint32_t from = off > at ? off - at : 0u;
+        uint32_t to = off + len - at < 0x100000u ? off + len - at : 0x100000u;
+        if (s5l.alias[i].native && at < off + len && from < 0x100000u)
+            host_code_sync(s5l.alias[i].va + from, s5l.alias[i].va + to);
+    }
+}
+#endif
+
+/* The guest invalidated its instruction cache. Hands the lines it cleaned to
+ * the host; a guest that cleaned its whole data cache named no line, so all of
+ * its memory is handed over. The first calls of each kind are logged with
+ * their cost, because the whole-memory case is the expensive one. */
+static void new_code_publish(void) {
+#ifdef __arm__
+    static unsigned lines_seen, all_seen;
+    struct timespec a, b;
+    int all = s_new_codes == 0u || s_new_codes > NEW_CODE_RANGES;
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    if (all) {
+        guest_code_sync(S5L_DRAM_BASE, S5L_DRAM_BASE + s5l.dram_size);
+        guest_code_sync(S5L_IRAM_BASE, S5L_IRAM_BASE + S5L_IRAM_SIZE);
+    } else {
+        for (unsigned i = 0; i < s_new_codes; i++)
+            for (uint32_t lo = s_new_code[i].lo, end; lo < s_new_code[i].hi; lo = end) {
+                end = (lo | 0xfffffu) + 1u;     /* sections need not be neighbours in DRAM */
+                if (end > s_new_code[i].hi || end == 0u) end = s_new_code[i].hi;
+                guest_code_sync(lo, end);
+            }
+    }
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    unsigned *seen = all ? &all_seen : &lines_seen;
+    if (++*seen <= 6u || (*seen & (*seen - 1u)) == 0u)
+        fprintf(stderr, "s5l8702: new guest code %s 0x%08x-0x%08x, %u us (time %u)\n",
+                all ? "anywhere in" : "at", all ? S5L_DRAM_BASE : s_new_code[0].lo,
+                all ? S5L_DRAM_BASE + s5l.dram_size : s_new_code[s_new_codes - 1u].hi,
+                (unsigned)((b.tv_sec - a.tv_sec) * 1000000 + (b.tv_nsec - a.tv_nsec) / 1000), *seen);
+#endif
+    s_new_codes = 0;
+}
+
 int s5l8702_cp15_op(void *ctx, struct arm_cpu *c, uint32_t insn) {
     (void)ctx;
     unsigned coproc = (insn >> 8) & 15u;
@@ -2133,8 +2341,12 @@ int s5l8702_cp15_op(void *ctx, struct arm_cpu *c, uint32_t insn) {
             }
             return 1;
         }
-        /* ARM926EJ-S ICache / unified cache invalidation requires discarding stale translated blocks. */
+        if (!read && (arm_cleans_line(insn) || ((crm == 5u || crm == 7u) && op2 == 1u)))
+            new_code_line(c->r[rt]);
+        /* ARM926EJ-S ICache / unified cache invalidation: new code reaches the
+         * host's instruction fetch, and stale translated blocks are discarded. */
         if (!read && (crm == 5u || crm == 7u)) {
+            new_code_publish();
             jit_flush();
             return 1;
         }
@@ -2573,7 +2785,7 @@ static void disp_composite_ui_layer(uint16_t *composed, int k,
  * the chroma layout when U and V are not adjacent. The format code then picks
  * 4:2:0/4:2:2/4:4:4 until a trace of the case-5 format argument settles it. */
 struct disp_video {
-    int valid, fmt, sx, sy, sw, sh, dw, dh, dx, dy, cw, ch;
+    int valid, fmt, sx, sy, sw, sh, rw, rh, dw, dh, dx, dy, cw, ch;
     int y_stride, uv_stride, sub;
     uint32_t y, u, v;
 };
@@ -2647,8 +2859,15 @@ static int disp_video_source(struct disp_video *v) {
         if (sx0 >= 0 && sy0 >= 0 && w > 0 && h > 0 && w <= 4096 && h <= 4096) {
             if (sx0 + w > ys) w = ys - sx0;
             if (w <= 0) return 0;
-            v->sw = w; v->sh = h;
+            /* The buffer the decoder fills is the whole luma plane, not the
+             * display window. A movie (320x240, 4:3 SAR) asks DISP to show
+             * source x=40..280 scaled to 320 wide; the host frame still goes
+             * into the full 320-wide plane, and only the blit crops. */
+            v->sw = ys;
+            v->sh = sy0 + h;
+            if (v->sh < v->dh) v->sh = v->dh;
             v->sx = sx0; v->sy = sy0;
+            v->rw = w; v->rh = h;
             v->sub = 420;
             v->y_stride = ys; v->uv_stride = uvs;
             return 1;
@@ -2660,7 +2879,7 @@ static int disp_video_source(struct disp_video *v) {
             h = (int)(((uint64_t)(uint32_t)v->dh * (uint32_t)vsc + 2048u) >> 12);
             if (w > ys) w = ys;
             if (w > 0 && h > 0 && w <= 4096 && h <= 4096) {
-                v->sw = w; v->sh = h;
+                v->sw = w; v->sh = h; v->rw = w; v->rh = h;
                 v->sub = 420;
                 v->y_stride = ys; v->uv_stride = uvs;
                 return 1;
@@ -2699,7 +2918,7 @@ static int disp_video_source(struct disp_video *v) {
     int w = uvs * 2;                /* 4:2:0 chroma stride is half the width */
     if (w > ys) w = ys;             /* a padded luma stride may exceed width */
     if (w <= 0 || w > 4096) return 0;
-    v->sw = w; v->sh = h;
+    v->sw = w; v->sh = h; v->rw = w; v->rh = h;
     v->sub = 420;
     v->y_stride = ys; v->uv_stride = uvs;
     return 1;
@@ -2776,8 +2995,8 @@ static int disp_video_find_mode(struct disp_video *v, int ignore_stage) {
         v->cw = (clipw > 0 && clipw < lw) ? clipw : lw;
         v->ch = (cliph > 0 && cliph < lh) ? cliph : lh;
         if (!disp_video_source(v)) {
-            v->sw = lw > stride ? stride : lw;
-            v->sh = lh;
+            v->sw = v->rw = lw > stride ? stride : lw;
+            v->sh = v->rh = lh;
             v->sub = (fmt == 9u) ? 422 : (fmt == 10u) ? 444 : 420;
             v->uv_stride = (v->sub == 444) ? v->sw : (v->sw + 1) / 2;
         }
@@ -2797,7 +3016,7 @@ static int disp_video_find_mode(struct disp_video *v, int ignore_stage) {
     v->dx = ox; v->dy = oy;
     v->cw = dw; v->ch = dh;
     if (!disp_video_source(v)) {
-        v->sw = dw; v->sh = dh;
+        v->sw = v->rw = dw; v->sh = v->rh = dh;
         v->sub = 420;
         v->y_stride = dw;
         v->uv_stride = (dw + 1) / 2;
@@ -2816,6 +3035,15 @@ static int disp_video_same(const struct disp_video *a, const struct disp_video *
     return a->fmt == b->fmt && a->sw == b->sw && a->sh == b->sh &&
            a->y_stride == b->y_stride && a->uv_stride == b->uv_stride &&
            a->sub == b->sub && a->y == b->y && a->u == b->u && a->v == b->v;
+}
+
+/* The same movie layout on new buffers. The movie player reallocates or
+ * double-buffers its planar YUV buffer when it restarts or seeks; that keeps
+ * the picture valid and only moves where host frames must be written. */
+static int disp_video_same_layout(const struct disp_video *a, const struct disp_video *b) {
+    return a->fmt == b->fmt && a->sw == b->sw && a->sh == b->sh &&
+           a->y_stride == b->y_stride && a->uv_stride == b->uv_stride &&
+           a->sub == b->sub;
 }
 
 static int disp_video_visible_find(struct disp_video *v) {
@@ -2842,13 +3070,25 @@ int s5l8702_video_frame_valid(void) {
     return disp_video_host_valid && disp_video_same(&v, &disp_video_host_sig);
 }
 
+/* 1 when the guest still programs the movie plane layout the host last wrote,
+ * even if the Y/U/V addresses moved (seek / double-buffer). A layout change is
+ * the guest leaving the movie for art or a menu. */
+int s5l8702_video_layout_held(void) {
+    if (!disp_video_host_active || !disp_video_host_valid) return 0;
+    struct disp_video v;
+    if (!disp_video_find(&v)) return 0;
+    return disp_video_same_layout(&v, &disp_video_host_sig);
+}
+
 /* BT.601 limited-range YUV to RGB565, the SD video matrix the firmware's
  * H.264 path uses. The per-pixel alpha is the stage's global alpha: planar YUV
  * has no alpha channel of its own. */
 static void disp_video_blit(uint16_t *composed, const struct disp_video *v,
                             enum disp_blend_mode bmode, uint32_t galpha) {
     if (!v->valid || v->dw <= 0 || v->dh <= 0) return;
-    int y_end = v->sy + v->sh;
+    int rw = v->rw > 0 ? v->rw : v->sw;
+    int rh = v->rh > 0 ? v->rh : v->sh;
+    int y_end = v->sy + rh;
     int uh = (v->sub == 420) ? (y_end + 1) / 2 : y_end;
     int uvsz = v->uv_stride * uh;
     const uint8_t *yp = s5l8702_ram_ptr(v->y, (uint32_t)(v->y_stride * y_end));
@@ -2873,16 +3113,16 @@ static void disp_video_blit(uint16_t *composed, const struct disp_video *v,
     int span = rx1 - rx0;
     int div_u = (v->sub == 444) ? 1 : 2;
     for (int i = 0; i < span; i++) {
-        int sx = v->sx + (int)(((long long)(rx0 + i - v->dx) * v->sw) / v->dw);
+        int sx = v->sx + (int)(((long long)(rx0 + i - v->dx) * rw) / v->dw);
         sx_tab[i] = sx;
         ux_tab[i] = sx / div_u;
     }
 
-    int can_neon_1to1 = (v->sx == 0 && v->sw == v->dw && v->sub == 420 && eff_a >= 255 && ((rx0 - v->dx) & 1) == 0);
+    int can_neon_1to1 = (v->sx == 0 && rw == v->dw && v->sub == 420 && eff_a >= 255 && ((rx0 - v->dx) & 1) == 0);
     (void)can_neon_1to1;
 
     for (int dy = ry0; dy < ry1; dy++) {
-        int sy = v->sy + (int)(((long long)(dy - v->dy) * v->sh) / v->dh);
+        int sy = v->sy + (int)(((long long)(dy - v->dy) * rh) / v->dh);
         int uy = sy / (v->sub == 420 ? 2 : 1);
         const uint8_t *yrow = yp + sy * v->y_stride;
         const uint8_t *urow = up + uy * v->uv_stride;
@@ -2961,10 +3201,16 @@ int s5l8702_video_write_rgb565(const uint8_t *rgb, int width, int height) {
     if (!rgb || width <= 0 || height <= 0 || !disp_video_find(&v)) return -1;
     /* Once the decoder owns a plane, a changed plane signature is the guest
      * leaving the movie screen (menu backdrop, Ken Burns art). Never paint
-     * movie frames into that buffer; tell the caller to stop the decoder. */
+     * movie frames into that buffer; tell the caller to stop the decoder.
+     * A new buffer allocation with the same movie layout is a seek/restart:
+     * follow it instead of rejecting every frame (which left the panel on the
+     * guest's uninitialised YUV buffer, green or black). */
     if (disp_video_host_active && disp_video_host_valid &&
-        !disp_video_same(&v, &disp_video_host_sig))
-        return -2;
+        !disp_video_same(&v, &disp_video_host_sig)) {
+        if (!disp_video_same_layout(&v, &disp_video_host_sig))
+            return -2;
+        disp_video_host_sig = v;
+    }
     int uh = (v.sub == 420) ? (v.sh + 1) / 2 : v.sh;
     uint8_t *yp = s5l8702_ram_ptr(v.y, (uint32_t)(v.y_stride * v.sh));
     uint8_t *up = s5l8702_ram_ptr(v.u, (uint32_t)(v.uv_stride * uh));
@@ -5242,18 +5488,29 @@ static int pmu_vbus(void) {
                            pin ? atoi(pin) != 0 : pmu_live_cable());
 }
 
-/* Charging power that is not a USB data session: a wall adapter. MBCS1 gets
- * USBOK only, but OOCSTAT and the USB-inserted pin stay off, because the guest
+/* Charging power that is not a USB data session: a wall adapter. MBCS1 still
+ * reports USBPRES|USBOK|bit2 so the guest cable predicate can see charge
+ * power; OOCSTAT and the USB-inserted pin stay off, because the guest
  * power driver starts its USB stack from OOCSTAT.EXTON2, not from MBCS1. */
 static int pmu_charge_power(void) {
-    return pmu_vbus() || s5l.batt_state == 'c' || s5l.batt_state == 'f' ||
-           s5l.batt_state == 'r';
+    /* The PMU's external-power state follows the known host charge letter,
+     * not the raw live cable: on a charge-only cable the cable can appear
+     * before the kernel reports Charging. If the PMU latched EXT2ON2R in that
+     * window, the guest woke to a resting charger (MBCS2 HALT, pin high) and
+     * missed the charging state that arrived a moment later. OOCSTAT and the
+     * USB PHY still use pmu_vbus() directly, so host enumeration and sync are
+     * unaffected. A test may force external power with VPOD_USB_VBUS. */
+    if (s5l.batt_state == 'c' || s5l.batt_state == 'f' ||
+        s5l.batt_state == 'r')
+        return 1;
+    return getenv("VPOD_USB_VBUS") && pmu_vbus() != 0;
 }
 
 static uint8_t pmu_mbcs1_power(void) {
-    /* USBPRES|USBOK on any external power. OOCSTAT and the USB-inserted pin
-     * stay off for a wall adapter, so this is the only place it is visible. */
-    return pmu_charge_power() ? 0x03u : 0x00u;
+    /* USBPRES|USBOK|bit2 on any external power. Bit 2 is the cable predicate
+     * the guest uses before it draws Charging; OOCSTAT still follows the USB
+     * session so a wall adapter can charge without starting the USB stack. */
+    return pmu_charge_power() ? 0x07u : 0x00u;
 }
 
 /* The cable's edges, latched into INT2.EXT2ON2R on a rise and EXT2ON2F on a
@@ -5262,9 +5519,11 @@ static uint8_t pmu_mbcs1_power(void) {
 static void pmu_cable_edge(void) {
     /* External power, not just a USB host: the guest power task takes MBCS1
      * as the charger state, and a wall adapter has no OOCSTAT cable bit. */
-    int live = pmu_charge_power();
-    if (pmu_cable_state >= 0)
-        s5l.pmu[0x03] = pmu_latch_next(s5l.pmu[0x03], pmu_cable_state, live);
+    int live;
+    if (pmu_cable_state < 0)
+        return;                     /* peripheral_reset() latches the boot edge */
+    live = pmu_charge_power();
+    s5l.pmu[0x03] = pmu_latch_next(s5l.pmu[0x03], pmu_cable_state, live);
     if (live != pmu_cable_state) {
         s5l.pmu[0x4b] = pmu_mbcs1_power(); /* the edge refreshes the stored byte */
         pmu_refresh_mbcs23();               /* charger state follows the same edge */
@@ -5376,7 +5635,10 @@ void s5l8702_pmu_tick(void) {
     jack_tick();
     static unsigned power_poll_ticks = 49;   /* ~1 s at 100 housekeeping ticks/s */
 
-    if (++power_poll_ticks >= 50u) {
+    /* A moved cable does not wait for the next gauge reading: a quick pull and
+     * replug between two readings would be no edge at all for the guest. */
+    if (++power_poll_ticks >= 50u ||
+        pmu_live_cable() != (s5l.batt_state != 'u')) {
         power_poll_ticks = 0;
         s5l_host_power_poll();
     }
@@ -5551,13 +5813,17 @@ static uint32_t codec_rate(uint8_t v) {
     }
 }
 
+/* Non-zero while a host movie owns the I2S clock. The guest movie player
+ * leaves CLKCTL2 at the music rate, and a later codec or CLKDIV write must
+ * not pull the DAC off the film's AAC rate: that re-inits the decoder at
+ * the wrong Hz and the picture clock walks away from the audio. */
+static unsigned g_movie_hz;
+
 /* The movie player sends its AAC frames to the DSP without changing CLKCTL2,
  * so while a host movie runs, pace the I2S/DMA and decode at the film's own
  * audio rate; back to the codec's rate when the movie stops. */
 void s5l8702_set_movie_audio_rate(unsigned rate) {
-    static unsigned applied;
-    if (rate == applied) return;
-    applied = rate;
+    g_movie_hz = rate;
     uint32_t fs = rate;
     if (!fs) fs = codec_rate(s5l.codec[0x05u]);
     if (fs < 8000u || fs > 96000u) fs = 44100u;
@@ -5588,12 +5854,15 @@ static void codec_write(uint8_t reg, uint8_t val) {
     if (r == 0x05u) {                     /* CLKCTL2: the codec's sample rate */
         uint32_t rate = codec_rate(val);
         if (rate) {
-            if (rate != s5l.i2s_bytes_per_sec / 4u)
-                fprintf(stderr, "codec: rate %u -> %u Hz (CLKCTL2 0x%02x)\n",
-                        s5l.i2s_bytes_per_sec / 4u, rate, val);
             s5l.codec_rate_set = 1;
-            s5l.i2s_bytes_per_sec = rate * 4u;
-            frameout_state(FRAMEOUT_EVENT_AUDIO_RATE, rate);
+            /* Movie playback keeps the film rate; remember CLKCTL2 for when it stops. */
+            if (!g_movie_hz) {
+                if (rate != s5l.i2s_bytes_per_sec / 4u)
+                    fprintf(stderr, "codec: rate %u -> %u Hz (CLKCTL2 0x%02x)\n",
+                            s5l.i2s_bytes_per_sec / 4u, rate, val);
+                s5l.i2s_bytes_per_sec = rate * 4u;
+                frameout_state(FRAMEOUT_EVENT_AUDIO_RATE, rate);
+            }
         }
     }
     if (!volume_from_hook && (r == CS42L55_PLAYCTL || r == 0x12u || r == 0x13u ||
@@ -6359,9 +6628,41 @@ static void spi_write(int port, uint32_t off, uint32_t val) {
  * any playback buffer a driver keeps queued. */
 #define AUDIO_TC_HOLD_US 20000ull
 
+/* The panel's frame-sync output, one edge per refresh, on GPIO pin 55: external
+ * interrupt word 6 - (55 >> 5) = 5, bit (55 & 7) + (3 - ((55 >> 3) & 3)) * 8 = 15,
+ * which reaches VIC0 line 1. A display driver sends the picture to the panel
+ * from this interrupt, and a film player retires the picture on screen and
+ * shows the next one from it: without the edge a film stops at its first
+ * picture. The period is a 60 Hz refresh; the panel's own rate was not measured. */
+#define PANEL_SYNC_STAT  (0x0b4u / 4u)
+#define PANEL_SYNC_EN    (0x0d4u / 4u)
+#define PANEL_SYNC_BIT   (1u << 15)
+#define PANEL_SYNC_US    16667u
+
+/* Latch the edge that is due. Edges a late tick missed are dropped, as the
+ * latch holds one, and a guest that has not armed the pin gets none. */
+static void panel_sync_tick(uint64_t now_us) {
+    if (!(s5l.eic[PANEL_SYNC_EN] & PANEL_SYNC_BIT) || now_us < s5l.panel_sync_us)
+        return;
+    s5l.panel_sync_us += PANEL_SYNC_US;
+    if (s5l.panel_sync_us <= now_us)
+        s5l.panel_sync_us = now_us + PANEL_SYNC_US;
+    s5l.eic[PANEL_SYNC_STAT] |= PANEL_SYNC_BIT;
+    eic_update_levels();
+}
+
 void s5l8702_tick(uint64_t now_us) {
     s5l.last_tick_us = now_us;
     i2c_deliver(now_us);
+    panel_sync_tick(now_us);
+    if (vpu_busy) {
+        int bad;
+        if (vpu_finished(&bad)) {
+            vpu_busy = 0;
+            if (bad) fprintf(stderr, "vpu: %d macroblocks not decoded\n", bad);
+            vpu_raise(1u);
+        }
+    }
     for (int ch = 0; ch < 8; ch++) {
         if (s5l.tim[ch].cmd & 1u)
             timer_sync_ch(ch, now_us);
@@ -6461,6 +6762,11 @@ uint64_t s5l8702_next_deadline_us(void) {
     }
     if (s5l.i2c_armed && (!earliest || s5l.i2c_due_us < earliest))
         earliest = s5l.i2c_due_us;
+    if (vpu_busy && (!earliest || now + 1000u < earliest))
+        earliest = now + 1000u;         /* ask the decoder's thread again */
+    if ((s5l.eic[PANEL_SYNC_EN] & PANEL_SYNC_BIT) &&
+        (!earliest || s5l.panel_sync_us < earliest))
+        earliest = s5l.panel_sync_us;
     for (int w = 0; w < 2; w++)
         for (int ch = 0; ch < 8; ch++)
             if (s5l.audio_dma_armed[w][ch] && (!earliest || s5l.audio_dma_due_us[w][ch] < earliest))
@@ -7436,8 +7742,11 @@ static void dsp_job_trace(uint32_t posted) {
  *   - output ring 0x22038000: +2 the slot count, +4 the slot size in 16-bit
  *     samples (the OS reads the slot address as base + index * [ring+4] * 2 at
  *     0x080BDDFC; left at 0 every read lands on slot 0, so each seventh frame
- *     plays seven times); slot i's ready flag at +10+4i and its 16-bit sample
- *     count at +12+4i;
+ *     plays seven times); slot i's ready flag at +10+4i and its count of 16-bit
+ *     samples at +12+4i, counted in the song's own channels: a slot always holds
+ *     stereo pairs, and the OS copies count / channels * 4 bytes of it (0x22006430).
+ *     Counting a mono song as stereo makes it read twice the slot: each frame
+ *     lasts twice its time and slot 6 runs off the end of the SRAM, a data abort;
  *   - the slots, from 0x22038100 up to the status area at 0x2203FF00.
  * Per job the OS takes one slot (0x080BDDA8), clears its ready flag and copies
  * its samples into its own output queue, which its DMA sends to I2S
@@ -7447,6 +7756,7 @@ static void dsp_job_trace(uint32_t posted) {
  * MPEG audio frame each. The program itself is not run: an MPEG audio frame is
  * decoded natively here and its stereo 16-bit samples go into the next slot.
  * Any other stream gets no slot, so the OS moves on as it does today. */
+#define DSP_PARAM    0x2203ff00u  /* what the OS tells the program about the song; AAC: +6 its rate (0x0809b0a0) */
 #define DSP_STATUS   0x2203ff28u
 #define DSP_RING     0x22038000u
 #define DSP_PCM      0x22038100u
@@ -7505,12 +7815,43 @@ static unsigned mpeg_frame_samples(const uint8_t *h, uint32_t len) {
     return (h[1] & 0x08u) ? 1152u : 576u;            /* MPEG-1, or MPEG-2/2.5 */
 }
 
+/* Channels of an AAC song, from the first audio element of a frame: 3 bits say its
+ * kind (0 = one channel). An encoder may put filler (6) or its own data (4) before it. */
+static int aac_channels(const uint8_t *in, uint32_t n) {
+    uint32_t bit = 0, end = n * 8u;
+    while (bit + 24u <= end) {
+        uint32_t o = bit >> 3, v = (uint32_t)in[o] << 24 | (uint32_t)in[o + 1u] << 16 | (uint32_t)in[o + 2u] << 8 |
+                     (o + 3u < n ? in[o + 3u] : 0u);
+        v <<= bit & 7u;
+        uint32_t kind = v >> 29;
+        if (kind == 6u) {                        /* 4 bits of length in bytes, 15 = 8 bits more */
+            uint32_t len = v >> 25 & 15u;
+            bit += 7u;
+            if (len == 15u) { len += (v >> 17 & 255u) - 1u; bit += 8u; }
+            bit += len * 8u;
+        } else if (kind == 4u) {                 /* a 4-bit tag, "byte aligned", 8 bits of length, 255 = 8 more */
+            uint32_t aligned = v >> 24 & 1u, len = v >> 16 & 255u;
+            bit += 16u;
+            if (len == 255u && bit + 8u <= end) { len += (v >> 8) & 255u; bit += 8u; }
+            if (aligned) bit = (bit + 7u) & ~7u;
+            bit += len * 8u;
+        } else
+            return kind ? 2 : 1;
+    }
+    return 2;
+}
+
 /* AAC-LC is the other codec the Classic sends to its DSP. FAAD2 is linked from
  * firmware/runner/faad (ARM, no runtime decoder library). The guest sends raw
- * access units; the decoder is configured from the I2S rate and stereo.
+ * access units; the decoder gets the song's rate from the program's own block.
  * The unit test takes the seam below on any host, ARM included, because it
  * links without the FAAD objects. */
-#if defined(__arm__) && !defined(S5L8702_TEST_AAC)
+#if (defined(__arm__) || defined(VPOD_HOST_FAAD)) && !defined(S5L8702_TEST_AAC)
+#ifdef VPOD_HOST_FAAD
+#include <neaacdec.h>
+typedef NeAACDecHandle aac_handle;
+typedef NeAACDecFrameInfo aac_info;
+#else
 typedef void *aac_handle;
 typedef struct {
     unsigned long bytesconsumed, samples;
@@ -7521,63 +7862,71 @@ typedef struct {
     unsigned char channel_position[8];
     unsigned char ps;
 } aac_info;
-extern aac_handle NeAACDecOpen(void);
+typedef struct {
+    unsigned char object_type;
+    unsigned long rate;
+    unsigned char format, down_matrix, old_adts, dontUpSampleImplicitSBR;
+} aac_config;
+extern aac_handle NeAACDecOpen(void);                    /* one decoder, made new by every call */
+extern aac_config *NeAACDecGetCurrentConfiguration(aac_handle);
 extern char NeAACDecInit2(aac_handle, unsigned char *, unsigned long, unsigned long *, unsigned char *);
 extern void *NeAACDecDecode(aac_handle, aac_info *, unsigned char *, unsigned long);
-static aac_handle g_aac;
-static unsigned g_aac_rate;
-static int g_aac_ready, g_aac_logged;
+#endif
+static aac_handle g_aac;                                 /* the decoder of this song, NULL before its first frame */
+static unsigned g_aac_rate;                              /* the rate it was opened for, as AAC numbers them */
+static int g_aac_logged;
 
-static unsigned aac_asc(unsigned rate, unsigned char *asc) {
-    int idx;
-    switch (rate) {
-    case 96000: idx = 0; break;
-    case 88200: idx = 1; break;
-    case 64000: idx = 2; break;
-    case 48000: idx = 3; break;
-    case 44100: idx = 4; break;
-    case 32000: idx = 5; break;
-    case 24000: idx = 6; break;
-    case 22050: idx = 7; break;
-    case 16000: idx = 8; break;
-    case 12000: idx = 9; break;
-    case 11025: idx = 10; break;
-    case 8000:  idx = 11; break;
-    default:    idx = 4; break;
-    }
-    unsigned v = (2u << 11) | ((unsigned)idx << 7) | (2u << 3);
+/* Every song gets a new decoder. NeAACDecInit2 alone keeps what the last stream left
+ * behind: a game's 22.05 kHz music turned every song after it into noise. */
+static void aac_reset(void) {
+#ifdef VPOD_HOST_FAAD
+    if (g_aac) NeAACDecClose(g_aac);
+#endif
+    g_aac = NULL;
+    g_aac_logged = 0;
+}
+
+/* The song's rate as AAC numbers them (0 = 96 kHz .. 11 = 8 kHz, 4 = 44.1 kHz). The OS
+ * writes it for the program. The I2S rate is no substitute: the OS mixes a game's
+ * 22.05 kHz music into 44.1 kHz. */
+static unsigned aac_rate(void) {
+    unsigned idx = dsp_get16(DSP_PARAM + 6u);
+    return idx <= 11u ? idx : 4u;
+}
+
+/* Open a decoder for raw stereo AAC-LC at the song's rate. */
+static int aac_open(void) {
+    unsigned char asc[2], ch = 0;
+    unsigned long sr = 0;
+    g_aac_rate = aac_rate();
+    unsigned v = 2u << 11 | g_aac_rate << 7 | 2u << 3;
     asc[0] = (unsigned char)(v >> 8);
     asc[1] = (unsigned char)v;
-    return 2u;
+    if (!(g_aac = NeAACDecOpen())) return 0;
+    /* A frame is 1024 samples, as the DSP makes it: up to 24 kHz FAAD would double them. */
+#ifdef VPOD_HOST_FAAD
+    NeAACDecConfigurationPtr cfg = NeAACDecGetCurrentConfiguration(g_aac);
+    cfg->outputFormat = FAAD_FMT_16BIT;
+    cfg->downMatrix = 1;
+    cfg->dontUpSampleImplicitSBR = 1;
+    NeAACDecSetConfiguration(g_aac, cfg);
+#else
+    NeAACDecGetCurrentConfiguration(g_aac)->dontUpSampleImplicitSBR = 1;
+#endif
+    if (NeAACDecInit2(g_aac, asc, 2u, &sr, &ch) == 0) return 1;
+    aac_reset();
+    return 0;
 }
 
-static void aac_reset(void) {
-    g_aac_ready = 0;
-    g_aac_logged = 0;
-    g_aac_rate = 0;
-}
-
-/* Returns frames written, 0 for a job that is not AAC, or -1 for a valid AAC
- * frame with no output yet (the first frame of a stream). */
-static int aac_decode(const uint8_t *in, uint32_t n, int16_t *pcm,
-                      unsigned max, int *channels) {
-    unsigned rate = s5l.i2s_bytes_per_sec / 4u;
+/* Returns the stereo frames written, 0 for a job that is not AAC, or -1 for a
+ * valid AAC frame with no output yet (the first frame of a stream). */
+static int aac_decode(const uint8_t *in, uint32_t n, int16_t *pcm, unsigned max) {
     if (!n) return 0;
-    if (rate < 8000u || rate > 96000u) rate = 44100u;
-    if (!g_aac) g_aac = NeAACDecOpen();
-    if (!g_aac) return 0;
-    if (!g_aac_ready || g_aac_rate != rate) {
-        unsigned char asc[2];
-        unsigned long sr = 0;
-        unsigned char ch = 0;
-        aac_asc(rate, asc);
-        if (NeAACDecInit2(g_aac, asc, 2u, &sr, &ch) != 0) {
-            if (!dsp.primed++) fprintf(stderr, "dsp: AAC init2 failed at %u Hz, %u bytes (%02x %02x)\n",
-                                       rate, n, n ? in[0] : 0u, n > 1u ? in[1] : 0u);
-            return 0;
-        }
-        g_aac_rate = rate;
-        g_aac_ready = 1;
+    if (g_aac && g_aac_rate != aac_rate()) aac_reset();
+    if (!g_aac && !aac_open()) {
+        if (!dsp.primed++) fprintf(stderr, "dsp: no AAC decoder for rate %u, %u bytes (%02x %02x)\n",
+                                   aac_rate(), n, in[0], n > 1u ? in[1] : 0u);
+        return 0;
     }
     union { aac_info i; unsigned char pad[512]; } info;
     memset(&info, 0, sizeof info);
@@ -7587,6 +7936,17 @@ static int aac_decode(const uint8_t *in, uint32_t n, int16_t *pcm,
     unsigned frames = (unsigned)(info.i.samples / (unsigned)ch);
     if (frames > max) frames = max;
     if (!frames) return -1;
+#ifdef VPOD_HOST_FAAD
+    /* Host FAAD2 already wrote interleaved 16-bit samples. */
+    {
+        const int16_t *s = (const int16_t *)out;
+        unsigned nch = ch > 1 ? 2u : 1u;
+        for (unsigned i = 0; i < frames; i++) {
+            pcm[2u * i] = s[nch * i];
+            pcm[2u * i + 1u] = nch > 1 ? s[nch * i + 1u] : s[nch * i];
+        }
+    }
+#else
     /* Rockbox's libfaad is fixed-point: the decoded PCM is 29-bit s15.14
      * int32_t in per-channel buffers whose pointers sit at time_out[0..1]
      * (NeAACDecStruct + 0x24 / + 0x28), not the int16_t block the generic
@@ -7603,13 +7963,12 @@ static int aac_decode(const uint8_t *in, uint32_t n, int16_t *pcm,
         pcm[2u * i] = (int16_t)l;
         pcm[2u * i + 1u] = (int16_t)r;
     }
-    ch = 2;
+#endif
     if (!g_aac_logged) {
         g_aac_logged = 1;
         fprintf(stderr, "dsp: AAC frame -> %u frames, %d channel(s), %lu Hz\n",
                 frames, ch, info.i.samplerate);
     }
-    *channels = ch;
     return (int)frames;
 }
 #elif defined(S5L8702_TEST_AAC)
@@ -7617,8 +7976,7 @@ static int aac_decode(const uint8_t *in, uint32_t n, int16_t *pcm,
  * the ARM object build above. */
 static int aac_first = 1;
 static void aac_reset(void) { aac_first = 1; }
-static int aac_decode(const uint8_t *in, uint32_t n, int16_t *pcm,
-                      unsigned max, int *channels) {
+static int aac_decode(const uint8_t *in, uint32_t n, int16_t *pcm, unsigned max) {
     (void)in;
     if (!n) return 0;
     if (aac_first) { aac_first = 0; return -1; }
@@ -7627,17 +7985,59 @@ static int aac_decode(const uint8_t *in, uint32_t n, int16_t *pcm,
         pcm[2u * i] = 0x1234;
         pcm[2u * i + 1u] = 0x1234;
     }
-    *channels = 2;
     return (int)frames;
 }
 #else
 static void aac_reset(void) { }
-static int aac_decode(const uint8_t *in, uint32_t n, int16_t *pcm,
-                      unsigned max, int *channels) {
-    (void)in; (void)n; (void)pcm; (void)max; (void)channels;
+static int aac_decode(const uint8_t *in, uint32_t n, int16_t *pcm, unsigned max) {
+    (void)in; (void)n; (void)pcm; (void)max;
     return 0;
 }
 #endif
+
+/* PCM WAVE in a DSP job: 8- or 16-bit, mono or stereo. Returns stereo frames
+ * written to pcm as interleaved L/R, 0 if the container is not playable PCM. */
+static int wav_pcm_frames(const uint8_t *in, uint32_t n, int16_t *pcm,
+                          unsigned max, int *song) {
+    uint32_t off = 12, data_off = 0, data_len = 0;
+    unsigned ch = 0, bits = 0, fmt = 0;
+    if (n < 44u) return 0;
+    while (off + 8u <= n) {
+        uint32_t sz = (uint32_t)in[off + 4] | ((uint32_t)in[off + 5] << 8) |
+                      ((uint32_t)in[off + 6] << 16) | ((uint32_t)in[off + 7] << 24);
+        if (off + 8u + sz > n) break;
+        if (!memcmp(in + off, "fmt ", 4) && sz >= 16u) {
+            fmt = (unsigned)in[off + 8] | ((unsigned)in[off + 9] << 8);
+            ch = (unsigned)in[off + 10] | ((unsigned)in[off + 11] << 8);
+            bits = (unsigned)in[off + 22] | ((unsigned)in[off + 23] << 8);
+        } else if (!memcmp(in + off, "data", 4)) {
+            data_off = off + 8u;
+            data_len = sz;
+            break;
+        }
+        off += 8u + sz + (sz & 1u);
+    }
+    if (fmt != 1u || (ch != 1u && ch != 2u) || (bits != 8u && bits != 16u) || !data_len)
+        return 0;
+    unsigned bpf = ch * (bits / 8u);
+    unsigned frames = data_len / bpf;
+    if (frames > max) frames = max;
+    for (unsigned i = 0; i < frames; i++) {
+        const uint8_t *s = in + data_off + i * bpf;
+        int16_t l, r;
+        if (bits == 16u) {
+            l = (int16_t)((unsigned)s[0] | ((unsigned)s[1] << 8));
+            r = ch == 2u ? (int16_t)((unsigned)s[2] | ((unsigned)s[3] << 8)) : l;
+        } else {
+            l = (int16_t)(((int)s[0] - 128) << 8);
+            r = ch == 2u ? (int16_t)(((int)s[1] - 128) << 8) : l;
+        }
+        pcm[2u * i] = l;
+        pcm[2u * i + 1u] = r;
+    }
+    *song = ch == 1u ? 1 : 2;
+    return (int)frames;
+}
 
 /* Run one job posted to the mailbox: gather its frame from the SDRAM
  * descriptor list (bit 0 of each link marks SDRAM, 0x080CD0F0), decode it and
@@ -7656,15 +8056,34 @@ static unsigned dsp_job(uint32_t posted) {
     }
     unsigned want = mpeg_frame_samples(dsp.in, n);
     unsigned got;
-    int ch = 2;
+    int ch = 2;                                  /* channels laid out in dsp.pcm */
+    int song = aac_channels(dsp.in, n);          /* channels of the song; an MPEG header says its own below */
     if (!want) {
-        int aac = aac_decode(dsp.in, n, (int16_t *)dsp.pcm, DSP_STRIDE / 2u, &ch);
+        /* A mailbox job that is a RIFF/WAVE file is PCM, not AAC. Game SFX
+         * files are 1-512 KiB and the OS reads them as 0x7d4-byte chunks
+         * (osos 0x08274e3c); this branch only helps if a job carries the
+         * header. Unverified on the player. */
+        if (n >= 12u && !memcmp(dsp.in, "RIFF", 4) && !memcmp(dsp.in + 8, "WAVE", 4)) {
+            int wav = wav_pcm_frames(dsp.in, n, (int16_t *)dsp.pcm, DSP_STRIDE / 2u, &song);
+            if (wav <= 0) {
+                if (!dsp.warned++)
+                    fprintf(stderr, "dsp: WAVE job %u bytes had no PCM frames\n", n);
+                return 0;
+            }
+            got = (unsigned)wav;
+            ch = 2;
+            goto dsp_slot;
+        }
+        /* The movie service matches the guest's AAC access unit to the file's
+         * sample table, so the host picture follows the guest's own clock and
+         * seeks. A weak stub below keeps the host AAC seam test linkable. */
+        if (n) video_note_aac(dsp.in, n);
+        int aac = aac_decode(dsp.in, n, (int16_t *)dsp.pcm, DSP_STRIDE / 2u);
         if (aac < 0) {
             /* The first frame of an AAC stream primes FAAD and decodes to no
              * samples. Give the OS its slot so the track does not end, and
              * keep time with one frame of silence. */
             got = 1024;
-            ch = 2;
             memset(dsp.pcm, 0, sizeof dsp.pcm);
             if (!dsp.primed++) fprintf(stderr, "dsp: AAC priming -> silent slot\n");
         } else if (!aac) {
@@ -7682,6 +8101,7 @@ static unsigned dsp_job(uint32_t posted) {
         memset(&info, 0, sizeof info);
         int frames = mp3dec_decode_frame(&dsp.mp3, dsp.in, (int)(n + 4u), dsp.pcm, &info);
         ch = info.channels == 1 ? 1 : 2;
+        song = dsp.in[3] >> 6 == 3 ? 1 : 2;
         if (frames <= 0) {
             /* A frame whose bit reservoir is not there yet (a stream's start, a seek)
              * decodes to nothing; it still covers its own length of time. */
@@ -7691,6 +8111,7 @@ static unsigned dsp_job(uint32_t posted) {
         }
         got = (unsigned)frames;
     }
+dsp_slot:
     if (got > DSP_STRIDE / 2u) got = DSP_STRIDE / 2u;
     uint8_t *out = s5l8702_ram_ptr(DSP_PCM + dsp.wr * DSP_STRIDE * 2u, DSP_STRIDE * 2u);
     if (!out) return 0;
@@ -7705,7 +8126,7 @@ static unsigned dsp_job(uint32_t posted) {
     if (!tee_init++ && getenv("DSP_TEE")) tee = fopen(getenv("DSP_TEE"), "wb");
     if (tee) fwrite(out, 4u, (size_t)got, tee);
     dsp_put16(DSP_RING + 10u + 4u * dsp.wr, 1u);
-    dsp_put16(DSP_RING + 12u + 4u * dsp.wr, (uint32_t)got * 2u);
+    dsp_put16(DSP_RING + 12u + 4u * dsp.wr, (uint32_t)got * (uint32_t)song);
     dsp.wr = (dsp.wr + 1u) % DSP_SLOTS;
     /* shortcut: both "ready" bits are set because the OS tests bit 1 for one
      * codec index and bit 0 for the rest (0x080BDDCC); revisit if a reader is
@@ -7861,8 +8282,8 @@ static int dev_write32(uint32_t a, uint32_t val, int orig_size) {
                 }
             if (fs >= 8000u && fs <= 96000u && fs != s5l.i2s_bytes_per_sec / 4u) {
                 fprintf(stderr, "i2s: CLKDIV 0x%08x gives %u Hz%s\n", val, fs,
-                        s5l.codec_rate_set ? " (CLKCTL2 owns the rate; ignored)" : "");
-                if (!s5l.codec_rate_set) {
+                        (s5l.codec_rate_set || g_movie_hz) ? " (CLKCTL2 owns the rate; ignored)" : "");
+                if (!s5l.codec_rate_set && !g_movie_hz) {
                     s5l.i2s_bytes_per_sec = fs * 4u;
                     frameout_state(FRAMEOUT_EVENT_AUDIO_RATE, fs);
                 }
@@ -7938,10 +8359,13 @@ static int dev_write32(uint32_t a, uint32_t val, int orig_size) {
                 if (bs) fprintf(stderr, "vpu bs %02x %02x %02x %02x %02x %02x %02x %02x (len %u)\n",
                                bs[0], bs[1], bs[2], bs[3], bs[4], bs[5], bs[6], bs[7], w[6]);
             }
+            video_note_vpu();
             s5l.vpu[0xf0 / 4u] = 0u;
-            s5l.vpu[0xf4 / 4u] = 0u;
-            if (s5l.edgeic[1] & (1u << IRQ_VPU)) s5l.vic_raw[1] |= 1u << IRQ_VPU;
-            vic_update_levels();
+            if (s5l8702_vpu_on() && vpu_start(val) == 0) vpu_busy = 1;
+            else vpu_raise(0u);
+        } else if (o == 0xecu && (val & 1u) && vpu_busy) {
+            vpu_abort();                /* the driver gave up on the picture */
+            vpu_busy = 0;
         }
         return 0;
     }
@@ -8258,62 +8682,6 @@ static int yt_id_ok(const char *id) {
     return n > 0 && n <= 64;
 }
 
-/* Start one download and return at once. A download takes longer than a
- * guest menu can wait; the library ingest that follows is the host's job. */
-static int yt_download_async(const char *req, uint32_t reply_ptr, uint32_t reply_cap) {
-    const char *tool = getenv("VPOD_YOUTUBE_CTL");
-    const char *ok = "ok\tqueued\n";
-    const char *bad = "error\tInvalid video id\n";
-    const char *err = "error\tno radio control\n";
-    const char *msg;
-    char buf[280], *id = buf, *title = (char *)"", *artist = (char *)"", *tab;
-    int fd;
-    pid_t pid;
-
-    if (!tool || !*tool) tool = "/usr/bin/iridium-youtube-ctl";
-    snprintf(buf, sizeof buf, "%s", req);
-    if ((tab = strchr(buf, '\t')) != NULL) {
-        *tab++ = 0;
-        title = tab;
-        if ((tab = strchr(title, '\t')) != NULL) {
-            *tab++ = 0;
-            artist = tab;
-        }
-    }
-    if (!yt_id_ok(id)) msg = bad;
-    else if (access(tool, X_OK) != 0) msg = err;
-    else {
-        pid = fork();
-        if (pid < 0) msg = "error\tCould not start download\n";
-        else if (pid == 0) {
-            char *const args[] = { "iridium-youtube-ctl", "download", id,
-                                   title[0] ? title : NULL,
-                                   artist[0] ? artist : NULL, NULL };
-            pid_t worker = fork();
-            if (worker != 0) _exit(0);       /* the runner reaps this first child */
-            setsid();
-            cloexec_from(3);   /* see host_time_sync_request */
-            fd = open("/dev/null", O_RDWR);
-            if (fd >= 0) {
-                dup2(fd, 0); dup2(fd, 1); dup2(fd, 2);
-                if (fd > 2) close(fd);
-            }
-            execv(tool, args);
-            _exit(127);
-        } else {
-            int st;
-            while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
-            msg = ok;
-        }
-    }
-    size_t n = strlen(msg);
-    if (n >= reply_cap) n = reply_cap - 1u;
-    for (size_t i = 0; i < n; i++)
-        s5l8702_mem_write(reply_ptr + (uint32_t)i, 1, (uint8_t)msg[i]);
-    s5l8702_mem_write(reply_ptr + (uint32_t)n, 1, 0);
-    return 0;
-}
-
 /* Put text in the guest's reply buffer, cut after the last whole line that fits. */
 static void guest_reply(uint32_t ptr, uint32_t cap, const char *text) {
     size_t n = strlen(text);
@@ -8340,7 +8708,8 @@ struct radio_cmd {
  * tabs into the arguments. Returns 0, or -2 for an operation without one. */
 static int radio_cmd(uint32_t op, char *req, struct radio_cmd *c) {
     static const struct { uint8_t op, tool; const char *verb; int timeout_ms; } table[] = {
-        /* tool 0: radio and sound, 1: YouTube Music, 2: games, apps, extensions */
+        /* tool 0: radio and sound, 1: YouTube Music, 2: games, apps, extensions, 3: the music library,
+         * 4: Rockbox themes */
         { 1, 0, "features", 3000 },        { 2, 0, "bt-state", 3000 },
         { 3, 0, "bt-scan", 10000 },        { 4, 0, "bt-pair", 15000 },
         { 5, 0, "bt-connect", 35000 },     { 6, 0, "bt-forget", 3000 },
@@ -8348,18 +8717,27 @@ static int radio_cmd(uint32_t op, char *req, struct radio_cmd *c) {
         { 9, 0, "wifi-join", 25000 },      { 10, 0, "audio-routes", 3000 },
         { 11, 0, "audio-route", 3000 },    { 13, 0, "bt-list", 3000 },
         { 14, 0, "bt-disconnect", 3000 },  { 15, 0, "bt-power", 3000 },
-        { 16, 0, "wifi-power", 3000 },     { 17, 0, "wifi-saved", 3000 },
+        { 16, 0, "wifi-power", 10000 },    { 17, 0, "wifi-saved", 3000 },
         { 18, 0, "wifi-forget", 3000 },    { 19, 1, "auth-state", 3000 },
         { 20, 1, "auth-begin", 20000 },    { 21, 1, "auth-poll", 20000 },
         { 22, 1, "auth-logout", 3000 },    { 23, 1, "playlist", 20000 },
         { 24, 1, "playlists", 20000 },     { 25, 1, "playlist", 20000 },
-        { 26, 1, "download", 30000 },      { 27, 1, "search", 20000 },
+        { 26, 1, "download", 120000 },     { 27, 1, "search", 20000 },
         { 34, 2, "--list", 10000 },        { 35, 2, "--info", 10000 },
         { 36, 2, "--stage", 300000 },       { 37, 2, "--remove", 10000 },
+        { 40, 2, "--update-all", 300000 },
+        { 38, 0, "wifi-online", 15000 },
+        { 39, 0, "system-poweroff", 5000 }, { 41, 3, "beside", 60000 },
+        { 42, 4, "list", 10000 },          { 43, 4, "info", 10000 },
+        { 44, 4, "preview", 60000 },       { 45, 4, "get", 120000 },
     };
-    static const char *const envs[] = { "VPOD_RADIO_CTL", "VPOD_YOUTUBE_CTL", "VPOD_INSTALL_CTL" };
+    static const char *const envs[] = {
+        "VPOD_RADIO_CTL", "VPOD_YOUTUBE_CTL", "VPOD_INSTALL_CTL", "VPOD_LIBRARY_CTL",
+        "VPOD_THEMES_CTL"
+    };
     static const char *const tools[] = {
-        "/usr/bin/podium-radio-ctl", "/usr/bin/iridium-youtube-ctl", "/usr/bin/iridium-install"
+        "/usr/bin/podium-radio-ctl", "/usr/bin/iridium-youtube-ctl", "/usr/bin/iridium-install",
+        "/usr/bin/iridium-library", "/usr/bin/iridium-themes"
     };
     size_t i = 0;
     int n = 2;
@@ -8377,6 +8755,8 @@ static int radio_cmd(uint32_t op, char *req, struct radio_cmd *c) {
         return 0;
     }
     if (op == 26) c->folder_env = "IRIDIUM_YT_OUTDIR";
+    if (op == 41) c->folder_env = "IRIDIUM_LIBRARY_OUT";
+    if (op == 44 || op == 45) c->folder_env = "IRIDIUM_THEMES_OUT";
     while (req && *req && n < 5) {
         char *tab = strchr(req, '\t');
         if (tab) *tab++ = 0;
@@ -8420,6 +8800,7 @@ static int32_t radio_job(uint32_t op, char *req, uint32_t reply_ptr, uint32_t re
         return got < 0 ? -2 : (int32_t)got;
     } else {
         id = 0;
+        if (atoi(req) == 41) s5l8702_disk_flush();      /* it reads the songs from the card */
         if (radio_cmd((uint32_t)atoi(req), rest, &c) == 0) {
             tool = getenv(c.env);
             spec = (struct job_spec){ tool && *tool ? tool : c.tool, c.argv, c.input,
@@ -8450,8 +8831,6 @@ int32_t s5l8702_radio_data(uint32_t block_addr) {
         /* Synchronous text ask not applicable natively without modal; empty string. */
         s5l8702_mem_write(reply_ptr, 1, 0);
         return 0;
-    case 26:
-        return yt_download_async(req, reply_ptr, reply_cap);
     case 28:
         /* Open Iridium's own Wi-Fi page over the guest. */
         if (!g_dev_replay) frameout_event(FRAMEOUT_EVENT_RADIO, 2);
@@ -8464,10 +8843,16 @@ int32_t s5l8702_radio_data(uint32_t block_addr) {
         if (!g_dev_replay) frameout_event(FRAMEOUT_EVENT_GAME, 1);
         guest_reply(reply_ptr, reply_cap, "ok\n");
         return 0;
-    case 36:
-        return -2;              /* takes minutes: only as a job */
+    case 36: case 38: case 41: case 44: case 45:
+        return -2;              /* longer than a menu may stand still: only as a job */
     }
     if (radio_cmd(op, req, &c) != 0) return -2;
+    /* Legacy 26 has no job reader. Persist only the request in this call;
+     * 29/26 still streams the result to the guest through 30 and 32. */
+    if (op == 26) {
+        c.argv[1] = "queue";
+        c.timeout_ms = 3000;
+    }
     rc = run_radio_ctl(c.env, c.tool, c.argv, out, sizeof out, c.timeout_ms, c.input);
     /* Copy the tool's own lines even on a failure: its "error\t..." line is
      * the only explanation the guest can show. */

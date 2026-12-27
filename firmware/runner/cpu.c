@@ -586,7 +586,7 @@ static int env_fetch(void *ctx, uint32_t pc, uint32_t *word) {
  *          Returns 0. The menu is a Linux program the front end starts.
  *   0x102  install the games the Game Installer extension requested; r1 is
  *          unused. Returns 0. The front end stops the guest, runs
- *          iridium-games --process, then starts the guest again. */
+ *          iridium-install --apply, then starts the guest again. */
 #define PV_CALL_RADIO_MENU 0x100u
 #define PV_CALL_RADIO_DATA 0x101u
 #define PV_CALL_GAME_INSTALL 0x102u
@@ -609,7 +609,7 @@ static void env_semihost(void *ctx, struct arm_cpu *c) {
     case 0x01: case 0x09: result = 1; break;                        /* SYS_OPEN, SYS_ISTTY */
     case 0x18: fprintf(stderr, "guest: exit through semihosting (reason %08x)\n", arg); break;
     case PV_CALL_RADIO_MENU:
-        if (!g_dev_replay) frameout_event(FRAMEOUT_EVENT_RADIO, arg > 2 ? 0 : arg);
+        if (!g_dev_replay) frameout_event(FRAMEOUT_EVENT_RADIO, arg > 5 ? 0 : arg);
         result = 0;
         break;
     case PV_CALL_RADIO_DATA:
@@ -746,20 +746,24 @@ static void print_state(const struct arm_cpu *c) {
             (unsigned long long)g_n_interp, (unsigned long long)g_n_exec, (unsigned long long)g_n_irq, dev);
 }
 
+/* Print the last interpreted addresses, if PCRING asked for them. */
+static void print_pc_ring(void) {
+    if (!interp_pc_ring_on) return;
+    fprintf(stderr, " last interpreted pcs (oldest first, +1: IRQ mode):");
+    for (unsigned k = 0; k < INTERP_PC_RING; k++) {
+        uint32_t p = interp_pc_ring[(interp_pc_ring_i + k) % INTERP_PC_RING];
+        if (p) fprintf(stderr, " %x", p);
+    }
+    fprintf(stderr, "\n");
+}
+
 static void fatal(const char *why, const struct arm_cpu *c, int sig, uint32_t addr) {
     uint32_t word = 0;
     mach_fetch(c->r[15], &word);
     fprintf(stderr, "FATAL: %s (sig=%d addr=%08x pc=%08x insn=%08x)%s\n", why, sig, addr, c->r[15], word,
             g_native_cop ? " on the COP" : "");
     print_state(c);
-    if (interp_pc_ring_on) {
-        fprintf(stderr, " last interpreted pcs (oldest first, +1: IRQ mode):");
-        for (unsigned k = 0; k < INTERP_PC_RING; k++) {
-            uint32_t p = interp_pc_ring[(interp_pc_ring_i + k) % INTERP_PC_RING];
-            if (p) fprintf(stderr, " %x", p);
-        }
-        fprintf(stderr, "\n");
-    }
+    print_pc_ring();
     fprintf(stderr, " last traps (oldest first, sig:pc:addr):");
     for (unsigned k = 0; k < RING_SIZE; k++) {
         unsigned j = (g_ring_i + k) % RING_SIZE;
@@ -1498,11 +1502,13 @@ static int fast_guest_fix(struct arm_cpu *c) {
 
     /* Harmless CP15 c7 MCR (DCache clean/invalidate, drain write buffer).
      * Not WFI (crm 0, op2 4) and not ICache invalidation (crm 5 or 7), which
-     * must stay with the handler so WFI sleeps and code changes flush JIT. */
+     * must stay with the handler so WFI sleeps and code changes flush JIT, and
+     * not the clean of new program code, whose address the handler collects. */
     if ((insn & 0x0f100010u) == 0x0e000010u && ((insn >> 8) & 15u) == 15u &&
         ((insn >> 20) & 1u) == 0 && ((insn >> 16) & 15u) == 7u) {
         unsigned op2 = (insn >> 5) & 7u, crm = insn & 15u;
-        if (!(crm == 0u && op2 == 4u) && crm != 5u && crm != 7u) {
+        if (!(crm == 0u && op2 == 4u) && crm != 5u && crm != 7u &&
+            !arm_publishes_code(env_fetch, NULL, pc, insn)) {
             uint32_t nop = (insn & 0xf0000000u) | 0x01a00000u;   /* mov r0, r0 */
             mach_mem_write(pc, 4, nop);
             __builtin___clear_cache((char *)(uintptr_t)pc, (char *)(uintptr_t)(pc + 4));
@@ -1820,6 +1826,8 @@ void cpu_run(const struct arm_cpu *start, const struct vcpu *v) {
             if (mach_fetch(c.r[15], &word)) snprintf(text, sizeof text, "%08x", word);
             fprintf(stderr, "cpu: cannot interpret %s at pc %08x (%s)\n",
                     text, c.r[15], (c.cpsr & ARM_CPSR_T) ? "Thumb" : "no model");
+            print_state(&c);
+            print_pc_ring();
             failed = 1;
             break;
         }

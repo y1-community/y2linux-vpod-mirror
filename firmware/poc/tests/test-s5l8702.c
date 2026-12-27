@@ -15,13 +15,17 @@
 #include "dev.h"
 #include "dock.h"
 #include "frameout.h"
+#include "interp.h"
 #include "machine.h"
 #include "privtrap.h"
 #include "s5l8702.h"
 
 /* Stubbed runner globals/hooks needed by s5l8702.c without linking cpu.c/machine.c */
 int g_frame_presented = 0;
-void frameout_state(uint32_t kind, uint32_t value) { (void)kind; (void)value; }
+static uint32_t g_last_audio_rate;
+void frameout_state(uint32_t kind, uint32_t value) {
+    if (kind == FRAMEOUT_EVENT_AUDIO_RATE) g_last_audio_rate = value;
+}
 void i2s_status(char *buf, int len) { if (len > 0) buf[0] = 0; }
 void i2s_set_route(char route) { (void)route; }
 void i2s_set_volume(uint32_t l, uint32_t r) { (void)l; (void)r; }
@@ -176,9 +180,11 @@ static void write_live_power_json(const char *body) {
         int fd = mkstemp(path);
         assert(fd >= 0);
         close(fd);
-        assert(setenv("PODIUM_POWER_JSON", path, 1) == 0);
         ready = 1;
     }
+    /* A later block may point the variable back at the hermetic test path;
+     * every call must reconnect the poll to this scratch gauge. */
+    assert(setenv("PODIUM_POWER_JSON", path, 1) == 0);
     FILE *f = fopen(path, "w");
     assert(f != NULL);
     assert(fputs(body, f) >= 0);
@@ -186,6 +192,7 @@ static void write_live_power_json(const char *body) {
 }
 
 static void poll_live_power(void) {
+    wheel_wait_us(260000u);              /* past the cable sample the gauge shares */
     for (int i = 0; i < 50; i++) s5l8702_pmu_tick();
 }
 
@@ -523,6 +530,8 @@ static void test_radio_jobs(void)
     f = fopen(tool, "w");
     assert(f);
     fprintf(f, "#!/bin/sh\ncase $1 in\n"
+               "queue) [ \"$2 $3 $4\" = 'dQw4 Halo Some One' ] && [ -z \"$IRIDIUM_YT_OUTDIR\" ] || exit 1\n"
+               "  printf 'ok\\tqueued\\n' ;;\n"
                "download) [ \"$2 $3 $4\" = 'dQw4 Halo Some One' ] || exit 1; printf 'the song' > \"$IRIDIUM_YT_OUTDIR/Halo.m4a\"\n"
                "  printf 'ok\\t%%s/Halo.m4a\\n' \"$IRIDIUM_YT_OUTDIR\" ;;\n"
                "wifi-join) read -r p; printf 'ok\\t%%s|%%s|%%s\\n' \"$#\" \"$2\" \"$p\" ;;\nesac\n");
@@ -532,6 +541,13 @@ static void test_radio_jobs(void)
     setenv("VPOD_RADIO_CTL", tool, 1);
     setenv("VPOD_INCOMING", in, 1);
 
+    /* No poll follows 26: even more than JOBS requests must leave the
+     * four job slots available to readers of the streaming ABI. */
+    for (int i = 0; i < 5; i++) {
+        assert(radio_call(26, "dQw4\tHalo\tSome One", reply, sizeof reply) == 0);
+        assert(strcmp(reply, "ok\tqueued\n") == 0);
+    }
+    assert(radio_call(26, "../x", reply, sizeof reply) == -2);
     assert(radio_call(29, "26\tdQw4\tHalo\tSome One", started, sizeof started) == 0);
     radio_finish(started, reply, sizeof reply);
     assert(strcmp(reply, "ok\tHalo.m4a\t8\n") == 0);
@@ -559,7 +575,29 @@ static void test_radio_jobs(void)
     puts("radio jobs: PASS");
 }
 
+/* Words of a guest routine by address, for arm_publishes_code. */
+static int routine_fetch(void *ctx, uint32_t pc, uint32_t *word) {
+    if (pc / 4u >= 8u) return 0;
+    *word = ((const uint32_t *)ctx)[pc / 4u];
+    return 1;
+}
+
+/* RepriseOS's routine for new program code (0x08a1b6f8): its line clean must
+ * keep trapping, because the handler needs the address. The same loop without
+ * the instruction-cache invalidation serves DMA and may become a no-op. */
+static void test_new_code_is_recognised(void) {
+    uint32_t w[8] = { 0xee070f3au, 0xe2800020u, 0xe1500001u, 0x3afffffbu,
+                      0xe3a00000u, 0xee070f9au, 0xee070f15u, 0xe12fff1eu };
+    assert(arm_publishes_code(routine_fetch, w, 0u, w[0]));
+    assert(!arm_publishes_code(routine_fetch, w, 20u, w[5]));    /* the drain */
+    w[0] = 0xee070f3eu;                                          /* clean and invalidate */
+    assert(arm_publishes_code(routine_fetch, w, 0u, w[0]));
+    w[6] = 0xe1a00000u;
+    assert(!arm_publishes_code(routine_fetch, w, 0u, w[0]));
+}
+
 int main(void) {
+    test_new_code_is_recognised();
     /* Only the live-power test below gives the runner a readable host gauge. */
     setenv("PODIUM_POWER_JSON", "/nonexistent-s5l8702-test-power", 1);
     /* 1. privtrap MSR immediate + APSR pass-through */
@@ -2572,6 +2610,17 @@ int main(void) {
         }
         assert(s5l8702_video_write_rgb565(red, 16, 16) == 1);
         assert(s5l8702_video_frame_valid() == 1);
+        assert(s5l8702_video_layout_held() == 1);
+        /* Seek reallocates the movie buffers; layout stays, host frame is stale. */
+        s5l8702_mem_write(0x38900038u, 4, 0x08730000u);
+        s5l8702_mem_write(0x3890003cu, 4, 0x08730400u);
+        s5l8702_mem_write(0x38900040u, 4, 0x08730440u);
+        assert(s5l8702_video_frame_valid() == 0);
+        assert(s5l8702_video_layout_held() == 1);
+        s5l8702_mem_write(0x38900038u, 4, 0x08720000u);
+        s5l8702_mem_write(0x3890003cu, 4, 0x08720400u);
+        s5l8702_mem_write(0x38900040u, 4, 0x08720440u);
+        assert(s5l8702_video_write_rgb565(red, 16, 16) == 1);
         g_test_us += 20000ull;
         s5l8702_frame_poll(g_test_us);
         video_px("host frame did not show after it was written",
@@ -2600,7 +2649,11 @@ int main(void) {
         s5l8702_frame_poll(g_test_us);
         video_px("host frame from another plane signature was reused",
                  g_last_fb[60 * 320 + 10], 0xfc00u);
+        /* A changed layout (stride) is the signal that the guest left the
+         * movie plane; a same-layout buffer move is a seek and is followed. */
+        s5l8702_mem_write(0x38900088u, 4, 128u);
         assert(s5l8702_video_write_rgb565(red, 16, 16) == -2);
+        s5l8702_mem_write(0x38900088u, 4, 64u);
         assert(y2[0] == 128u && u2[0] == 128u && v2[0] == 128u);
         assert(s5l8702_video_frame_valid() == 0);
         g_test_us += 20000ull;
@@ -2636,6 +2689,93 @@ int main(void) {
         s5l8702_mem_write(0x3890003cu, 4, 0u);
         s5l8702_mem_write(0x38900040u, 4, 0u);
         s5l8702_mem_write(0x3890004cu, 4, 0u);
+        s5l8702_video_set_decoder_active(0);
+    }
+
+    /* 9d. Movie plane with a cropped, horizontally scaled source window:
+     * RepriseOS programs +0x030/+0x034 to source x=40..280 for a 320-wide
+     * 4:3-SAR frame so the 240-wide window fills the 320-wide screen. The
+     * decoder must still be given the full 320x240 buffer; only the blit
+     * crops. Separate allocations make the Y/U/V gaps useless, so this also
+     * guards the preview-pane geometry fix. */
+    {
+        uint8_t *my = s5l8702_ram_ptr(0x08800000u, 320u * 240u);
+        uint8_t *mu = s5l8702_ram_ptr(0x08820000u, 160u * 120u);
+        uint8_t *mv = s5l8702_ram_ptr(0x08835000u, 160u * 120u);
+        assert(my && mu && mv);
+        memset(my, 0, 320u * 240u);
+        memset(mu, 128, 160u * 120u);
+        memset(mv, 128, 160u * 120u);
+
+        s5l8702_mem_write(0x38900024u, 4, 0x00ff8000u); /* orange BG */
+        s5l8702_mem_write(0x3890002cu, 4, 0x00a00140u); /* ys=320 uvs=160 */
+        s5l8702_mem_write(0x38900030u, 4, (40u << 16) | 0u);
+        s5l8702_mem_write(0x38900034u, 4, (280u << 16) | 240u);
+        s5l8702_mem_write(0x38900038u, 4, 0x08800000u);
+        s5l8702_mem_write(0x3890003cu, 4, 0x08820000u);
+        s5l8702_mem_write(0x38900040u, 4, 0x08835000u);
+        s5l8702_mem_write(0x38900044u, 4, 0u);
+        s5l8702_mem_write(0x3890004cu, 4, 0x0c001000u); /* hsc=0.75, vsc=1 */
+        s5l8702_mem_write(0x38900050u, 4, 0u);
+        s5l8702_mem_write(0x38900054u, 4, (320u << 16) | 240u);
+        s5l8702_mem_write(0x38900088u, 4, 320u);
+        s5l8702_mem_write(0x3890008cu, 4, 8u << 8);
+        s5l8702_mem_write(0x38900090u, 4, 0u);
+        s5l8702_mem_write(0x38900094u, 4, (320u << 16) | 240u);
+        s5l8702_mem_write(0x3890009cu, 4, 0u);
+        s5l8702_mem_write(0x389000d4u, 4, 1u);
+        s5l8702_mem_write(0x389000d8u, 4, 0u);
+        s5l8702_mem_write(0x389000e0u, 4, 0u);
+        s5l8702_mem_write(0x389000e8u, 4, 0u);
+        s5l8702_mem_write(0x38900008u, 4, 1u << 4);
+
+        struct s5l_video_plane vp;
+        assert(s5l8702_video_plane(&vp) == 1);
+        assert(vp.width == 320 && vp.height == 240);
+        assert(vp.y == my && vp.u == mu && vp.v == mv);
+
+        /* Left/right margins black, center red: the blit must crop the
+         * margins away and stretch the center over the full 320x240. */
+        uint8_t frame[320 * 240 * 2];
+        for (int yy = 0; yy < 240; yy++)
+            for (int xx = 0; xx < 320; xx++) {
+                int i = (yy * 320 + xx) * 2;
+                if (xx >= 40 && xx < 280) { frame[i] = 0x00u; frame[i + 1] = 0xf8u; }
+                else { frame[i] = 0x00u; frame[i + 1] = 0x00u; }
+            }
+        assert(s5l8702_video_write_rgb565(frame, 320, 240) == 1);
+        g_test_us += 20000ull;
+        s5l8702_frame_poll(g_test_us);
+        for (int yy = 0; yy < 240; yy += 30)
+            for (int xx = 0; xx < 320; xx += 20) {
+                uint16_t p = g_last_fb[yy * 320 + xx];
+                if (p == 0xfc00u || p == 0x0000u) {
+                    fprintf(stderr,
+                            "MOVIE-CROP FAIL: (%d,%d) got 0x%04x (stretched crop missing)\n",
+                            xx, yy, p);
+                    exit(1);
+                }
+            }
+
+        /* The preview pane asks for the whole 0..320 x 0..240 window. */
+        s5l8702_mem_write(0x38900030u, 4, 0u);
+        s5l8702_mem_write(0x38900034u, 4, (320u << 16) | 240u);
+        assert(s5l8702_video_plane(&vp) == 1);
+        assert(vp.width == 320 && vp.height == 240);
+
+        s5l8702_mem_write(0x38900008u, 4, 0u);
+        s5l8702_mem_write(0x38900024u, 4, 0u);
+        s5l8702_mem_write(0x3890002cu, 4, 0u);
+        s5l8702_mem_write(0x38900030u, 4, 0u);
+        s5l8702_mem_write(0x38900034u, 4, 0u);
+        s5l8702_mem_write(0x38900038u, 4, 0u);
+        s5l8702_mem_write(0x3890003cu, 4, 0u);
+        s5l8702_mem_write(0x38900040u, 4, 0u);
+        s5l8702_mem_write(0x3890004cu, 4, 0u);
+        s5l8702_mem_write(0x38900054u, 4, 0u);
+        s5l8702_mem_write(0x38900088u, 4, 0u);
+        s5l8702_mem_write(0x3890008cu, 4, 0u);
+        s5l8702_mem_write(0x38900094u, 4, 0u);
         s5l8702_video_set_decoder_active(0);
     }
 
@@ -2707,7 +2847,7 @@ int main(void) {
     g_test_us += 300ull; s5l8702_tick(g_test_us);
     uint32_t mbcs1 = 0;
     s5l8702_mem_read(0x3c60000cu, 4, &mbcs1);
-    assert(mbcs1 == 0x03u);
+    assert(mbcs1 == 0x07u);
     /* The pin is released with the latch on that same read unless the hold
      * switch also holds it, which this test may have set: the release is
      * measured on the player, where the guest sees the cable change twice. */
@@ -2733,7 +2873,10 @@ int main(void) {
         uint32_t ins = 0, chg = 0;
         s5l8702_mem_read(0x3cf00184u, 4, &ins);
         s5l8702_mem_read(0x3cf00164u, 4, &chg);
-        assert((ins & 0x08u) && (chg & 0x10u));        /* inserted, resting: not charging */
+        /* A cable that comes back is external power, also when no gauge can be
+         * read and the front end's letter still says 'u': below 100 % the
+         * guest sees charging, and the PMU edge tells it about the replug. */
+        assert((ins & 0x08u) && !(chg & 0x10u));
         const char *charging = "%080c";
         for (int i = 0; charging[i]; i++) s5l8702_wheel_key(charging[i]);
         g_test_cable = 0;
@@ -2753,7 +2896,7 @@ int main(void) {
         wheel_wait_us(260000u); s5l8702_pmu_tick();
         s5l8702_mem_read(0x3cf00184u, 4, &ins);
         s5l8702_mem_read(0x3cf00164u, 4, &chg);
-        assert((ins & 0x08u) && (chg & 0x10u));        /* USB host, battery resting */
+        assert((ins & 0x08u) && !(chg & 0x10u));       /* USB host again: charging */
         printf("cable pins: usb-inserted %u charger-status %u\n", (ins >> 3) & 1u, (chg >> 4) & 1u);
     }
 
@@ -2789,6 +2932,59 @@ int main(void) {
         assert(mv0c == mv0);                            /* no on-cable voltage clamp */
         assert((id40 >> 4) == 15u && (id81 >> 4) == 15u); /* nothing on the dock */
         assert(chg == 0u);                              /* no charger-ID voltage */
+    }
+
+    /* Host percent must land in the Classic gauge bucket a real Classic would
+     * show for that charge. The OS counts how many of the 15 ADC thresholds
+     * at 0x089d34da are <= the reading (0x082b2f9c); a wrong mV/ADC map puts
+     * 10 %, 50 % or 90 % in the same bucket or in the neighbour. */
+    {
+        static const uint16_t thresh[15] = {
+            675, 721, 732, 750, 761, 769, 776, 784, 792, 801, 825, 847, 865, 877, 901
+        };
+        /* Inclusive host-percent ranges for levels 0..15, from that gauge. */
+        static const int last_pct[16] = {
+            2, 10, 16, 23, 30, 36, 43, 50, 56, 63, 70, 76, 83, 90, 96, 100
+        };
+        int pct, level, expect;
+        uint32_t adc, adc40_batt, adc40_chg;
+        char frame[8];
+
+        g_test_cable = 0;
+        wheel_wait_us(260000u); s5l8702_pmu_tick();
+        for (pct = 0; pct <= 100; pct++) {
+            snprintf(frame, sizeof frame, "%%%03du", pct);
+            send_battery_frame(frame);
+            adc = pmu_adc(1u, 0);
+            level = 0;
+            while (level < 15 && thresh[level] <= adc) level++;
+            expect = 0;
+            while (expect < 15 && pct > last_pct[expect]) expect++;
+            if (level != expect) {
+                fprintf(stderr, "battery map: host %d %% adc %u -> level %d, want %d\n",
+                        pct, adc, level, expect);
+                assert(level == expect);
+            }
+        }
+        send_battery_frame("%040u");
+        adc40_batt = pmu_adc(1u, 0);
+        send_battery_frame("%010u");
+        {
+            uint32_t a10 = pmu_adc(1u, 0);
+            send_battery_frame("%050u");
+            uint32_t a50 = pmu_adc(1u, 0);
+            send_battery_frame("%090u");
+            uint32_t a90 = pmu_adc(1u, 0);
+            assert(a10 < a50 && a50 < a90);            /* 10/50/90 are distinct fills */
+        }
+        g_test_cable = 1;
+        wheel_wait_us(260000u); s5l8702_pmu_tick();
+        send_battery_frame("%040c");
+        adc40_chg = pmu_adc(1u, 0);
+        assert(adc40_chg == adc40_batt);               /* charging does not force full ADC */
+        printf("battery map: 0..100 buckets ok; 40%% adc batt=%u chg=%u\n",
+               adc40_batt, adc40_chg);
+        send_battery_frame("%100u");
     }
 
     /* 3d. Audio DSP at 0x38500000: the start (+0x984) reports the program running
@@ -2861,7 +3057,8 @@ int main(void) {
         s5l8702_mem_write(D + 0x100u, 4, DESC | 1u);
         memcpy(&h, s5l8702_ram_ptr(0x2203ff28u, 2u), 2u); assert(h & 1u);
         memcpy(&h, s5l8702_ram_ptr(0x2203800au, 2u), 2u); assert(h == 1u);
-        memcpy(&h, s5l8702_ram_ptr(0x2203800cu, 2u), 2u); assert(h == 2304u);
+        /* One channel in the song: 1152 samples, though the slot holds pairs. */
+        memcpy(&h, s5l8702_ram_ptr(0x2203800cu, 2u), 2u); assert(h == 1152u);
         const uint8_t *pcm = s5l8702_ram_ptr(0x22038100u, 4608u);
         unsigned nonzero = 0;
         for (unsigned i = 0; i < 2304u; i++) {
@@ -2902,10 +3099,49 @@ int main(void) {
         memcpy(desc, dw, sizeof dw);
         s5l8702_mem_write(D + 0x100u, 4, DESC | 1u);
         memcpy(&h, s5l8702_ram_ptr(0x22038016u, 2u), 2u); assert(h == 1u);
-        memcpy(&h, s5l8702_ram_ptr(0x22038018u, 2u), 2u); assert(h == 2304u);
+        memcpy(&h, s5l8702_ram_ptr(0x22038018u, 2u), 2u); assert(h == 1152u);
+
+        /* The same two with the other channel count: a stereo MPEG header, and an
+         * AAC frame that opens with a single-channel element (an audiobook). */
+        src[3] = 0x04;
+        s5l8702_mem_write(D + 0x100u, 4, DESC | 1u);
+        memcpy(&h, s5l8702_ram_ptr(0x2203801cu, 2u), 2u); assert(h == 2304u);
+        memset(src, 0x01, sizeof aac);
+        dw[1] = ((uint32_t)sizeof aac << 16) | 0x0f80u;
+        memcpy(desc, dw, sizeof dw);
+        s5l8702_mem_write(D + 0x100u, 4, DESC | 1u);
+        memcpy(&h, s5l8702_ram_ptr(0x22038020u, 2u), 2u); assert(h == 64u);
+        /* A RIFF/WAVE mailbox job must play as PCM, not as AAC. */
+        {
+            uint8_t wav[48];
+            memset(wav, 0, sizeof wav);
+            memcpy(wav, "RIFF", 4);
+            wav[4] = 40;
+            memcpy(wav + 8, "WAVEfmt ", 8);
+            wav[16] = 16;
+            wav[20] = 1;            /* PCM */
+            wav[22] = 1;            /* mono */
+            wav[24] = 0x22; wav[25] = 0x56; /* 22050 Hz */
+            wav[32] = 2;            /* block align */
+            wav[34] = 16;           /* bits */
+            memcpy(wav + 36, "data", 4);
+            wav[40] = 4;
+            wav[44] = 0x00; wav[45] = 0x40; /* 16384 */
+            wav[46] = 0x00; wav[47] = 0xc0; /* -16384 */
+            memcpy(src, wav, sizeof wav);
+            dw[1] = ((uint32_t)sizeof wav << 16) | 0x0f80u;
+            memcpy(desc, dw, sizeof dw);
+            s5l8702_mem_write(D + 0x100u, 4, DESC | 1u);
+            memcpy(&h, s5l8702_ram_ptr(0x22038022u, 2u), 2u);
+            assert(h == 1u);
+            memcpy(&h, s5l8702_ram_ptr(0x22038024u, 2u), 2u);
+            assert(h == 2u);
+            const uint8_t *wp = s5l8702_ram_ptr(0x22038100u + 6u * 2304u * 2u, 8u);
+            assert(wp[0] == 0x00 && wp[1] == 0x40);
+        }
         s5l8702_mem_write(D + 0xc48u, 4, 4u);
         s5l8702_mem_write(0x38e00014u, 4, 0xffffffffu);
-        printf("dsp: one MPEG frame -> slot 0, 2304 samples, %u non-zero; AAC priming -> silent slot 1; AAC -> slot 2, %u non-zero; MP3 -> slot 3\n",
+        printf("dsp: one mono MPEG frame -> slot 0, 1152 samples, %u non-zero; AAC priming -> silent slot 1; AAC -> slot 2, %u non-zero; MP3 -> slot 3\n",
                nonzero, aac_nonzero);
     }
 
@@ -3047,7 +3283,7 @@ int main(void) {
         assert(dock_presented() == 1);
         assert(pmu_adc(7u, 0) == 860u);
         assert((pmu_adc(7u, 1) >> 4) == 13u);
-        assert(pmu_i2c_read(0x4bu) == 0x03u);
+        assert(pmu_i2c_read(0x4bu) == 0x07u);
         assert(pmu_i2c_read(0x4cu) == 0x2au);
         assert(pmu_i2c_read(0x4du) == 0xe0u);
 
@@ -3070,10 +3306,36 @@ int main(void) {
     }
 
     /* 11f. The live host gauge drives a RepriseOS/RetailOS guest even without
-     * the front end: charging, Charged (full_latched), and an unplug that beats
-     * a stale Charging JSON; a stale front-end frame cannot overwrite the live
-     * host reading. A charging pack at 99 % or 100 % stays charging until the
-     * platform latches full. */
+     * the front end: charging below 100 %, Charged only at 100 % on a cable,
+     * and an unplug that beats a stale Charging JSON; a stale front-end frame
+     * cannot overwrite the live host reading. */
+    /* The cable's edge and its level agree. The guest is interrupted, reads
+     * INT2 and then asks OOCSTAT whether a cable is there. The switch moves
+     * here right after a fresh sample, the worst moment: when the edge came
+     * from a newer sample than the level, a replug read as "still out". */
+    write_live_power_json("{\"battery\":{\"percent\":80,\"status\":\"Charging\","
+                          "\"charging\":true,\"full_latched\":false}}");
+    for (int in = 0; in <= 1; in++) {
+        uint32_t pend = 0;
+        g_test_cable = !in;
+        wheel_wait_us(260000u);
+        for (int i = 0; i < 60; i++) s5l8702_pmu_tick();
+        /* The pin is shared: read every latch, then take a fresh sample. */
+        (void)pmu_i2c_read(0x03u);
+        (void)pmu_i2c_read(0x04u);
+        (void)pmu_i2c_read(0x85u);
+        (void)pmu_i2c_read(0x12u);
+        g_test_cable = in;
+        for (int i = 0; i < 400 && !(pend & 8u); i++) {
+            wheel_wait_us(1000u);
+            s5l8702_pmu_tick();
+            s5l8702_mem_read(0x39a000acu, 4, &pend);
+        }
+        assert(pend & 8u);
+        assert(pmu_i2c_read(0x03u) & (in ? 0x10u : 0x20u));
+        assert(!!(pmu_i2c_read(0x12u) & 0x04u) == in);
+    }
+
     {
         uint32_t chg = 0;
 
@@ -3082,7 +3344,7 @@ int main(void) {
         write_live_power_json("{\"battery\":{\"percent\":80,\"status\":\"Charging\","
                               "\"charging\":true,\"full_latched\":false}}");
         poll_live_power();
-        assert(pmu_i2c_read(0x4bu) == 0x03u);
+        assert(pmu_i2c_read(0x4bu) == 0x07u);
         assert(pmu_i2c_read(0x4cu) == 0x23u && pmu_i2c_read(0x4du) == 0xd0u);
         s5l8702_mem_read(0x3cf00164u, 4, &chg);
         assert((chg & 0x10u) == 0u);                     /* charging pin low */
@@ -3092,24 +3354,15 @@ int main(void) {
         assert((chg & 0x10u) == 0u);
         assert(pmu_batt_mv() == mv80);
 
-        /* full_latched at 99 %: Charged, not Charging. Reaching full latches
-         * INT3.BATFULL, which the guest reads clear-on-read and sees on the
-         * shared PMU interrupt pin. */
-        (void)pmu_i2c_read(0x04u);                       /* clear any earlier event */
+        /* full_latched at 99 % stays Charging: Charged is 100 % only.
+         * Classic 0x080498b8 maps pin 92 low to Charging (1). */
         write_live_power_json("{\"battery\":{\"percent\":99,\"status\":\"Charging\","
                               "\"charging\":true,\"full_latched\":true}}");
         poll_live_power();
-        assert(pmu_i2c_read(0x4bu) == 0x03u);
-        assert(pmu_i2c_read(0x4cu) == 0x2au && pmu_i2c_read(0x4du) == 0xe0u);
-        {
-            uint32_t eic = 0;
-            s5l8702_mem_read(0x39a000acu, 4, &eic);
-            assert((eic & (1u << 3)) != 0u);             /* PMU INT pin asserted */
-        }
-        assert((pmu_i2c_read(0x04u) & 0x01u) != 0u);     /* INT3.BATFULL */
-        assert((pmu_i2c_read(0x04u) & 0x01u) == 0u);     /* clear-on-read */
+        assert(pmu_i2c_read(0x4bu) == 0x07u);
+        assert(pmu_i2c_read(0x4cu) == 0x23u && pmu_i2c_read(0x4du) == 0xd0u);
         s5l8702_mem_read(0x3cf00164u, 4, &chg);
-        assert((chg & 0x10u) != 0u);                     /* Charged: pin high */
+        assert((chg & 0x10u) == 0u);                     /* still charging */
 
         /* 99 % while the platform still says Charging stays Charging: no
          * whole-percent promotion to full and no 100 % cell voltage. */
@@ -3121,28 +3374,46 @@ int main(void) {
         assert((chg & 0x10u) == 0u);                     /* still charging */
         assert(pmu_batt_mv() >= 3964u && pmu_batt_mv() <= 4011u);
 
-        /* 100 % while the platform still says Charging also stays Charging. */
+        /* 100 % on a cable is Charged even while the JSON still says
+         * Charging: pin 92 high, MBCS2 BAT_FULL, INT3.BATFULL. */
+        (void)pmu_i2c_read(0x04u);
         write_live_power_json("{\"battery\":{\"percent\":100,\"status\":\"Charging\","
                               "\"charging\":true,\"full_latched\":false}}");
         poll_live_power();
-        assert(pmu_i2c_read(0x4cu) == 0x23u && pmu_i2c_read(0x4du) == 0xd0u);
+        assert(pmu_i2c_read(0x4cu) == 0x2au && pmu_i2c_read(0x4du) == 0xe0u);
+        {
+            uint32_t eic = 0;
+            s5l8702_mem_read(0x39a000acu, 4, &eic);
+            assert((eic & (1u << 3)) != 0u);             /* PMU INT pin asserted */
+        }
+        assert((pmu_i2c_read(0x04u) & 0x01u) != 0u);     /* INT3.BATFULL */
+        assert((pmu_i2c_read(0x04u) & 0x01u) == 0u);     /* clear-on-read */
         s5l8702_mem_read(0x3cf00164u, 4, &chg);
-        assert((chg & 0x10u) == 0u);
+        assert((chg & 0x10u) != 0u);                     /* Charged: pin high */
         assert(pmu_batt_mv() == 4011u);
 
-        /* External power with the charger resting is not charging: the pin
-         * stays high and MBCS2 reports HALT with the USB source. Charging
-         * stopping latches INT3.CHGHALT for the guest's power task. */
-        (void)pmu_i2c_read(0x04u);
+        /* Below 100 %, Not charging on a cable stays Charging: the guest
+         * draws the bolt, not the Charged plug. */
         write_live_power_json("{\"battery\":{\"percent\":99,\"status\":\"Not charging\","
                               "\"charging\":false,\"full_latched\":false}}");
         poll_live_power();
-        assert(pmu_i2c_read(0x4bu) == 0x03u);
-        assert(pmu_i2c_read(0x4cu) == 0x2bu && pmu_i2c_read(0x4du) == 0xc0u);
-        assert((pmu_i2c_read(0x04u) & 0x02u) != 0u);     /* INT3.CHGHALT */
-        assert((pmu_i2c_read(0x04u) & 0x02u) == 0u);     /* clear-on-read */
+        assert(pmu_i2c_read(0x4bu) == 0x07u);
+        assert(pmu_i2c_read(0x4cu) == 0x23u && pmu_i2c_read(0x4du) == 0xd0u);
         s5l8702_mem_read(0x3cf00164u, 4, &chg);
-        assert((chg & 0x10u) != 0u);                     /* resting: pin high */
+        assert((chg & 0x10u) == 0u);                     /* bolt: pin low */
+
+        /* 100 % Not charging on a cable is Charged (BAT_FULL), not HALT:
+         * the pack is full, charge current has stopped, and the guest
+         * status bar must show the fully-charged icon while plugged in. */
+        (void)pmu_i2c_read(0x04u);
+        write_live_power_json("{\"battery\":{\"percent\":100,\"status\":\"Not charging\","
+                              "\"charging\":false,\"full_latched\":false}}");
+        poll_live_power();
+        assert(pmu_i2c_read(0x4bu) == 0x07u);
+        assert(pmu_i2c_read(0x4cu) == 0x2au && pmu_i2c_read(0x4du) == 0xe0u);
+        assert((pmu_i2c_read(0x04u) & 0x01u) != 0u);     /* INT3.BATFULL */
+        s5l8702_mem_read(0x3cf00164u, 4, &chg);
+        assert((chg & 0x10u) != 0u);                     /* Charged: pin high */
 
         /* The cable leaves while the saved JSON still says Charging: the
          * guest unplugs, and the battery level keeps following the host. */
@@ -3171,16 +3442,96 @@ int main(void) {
         assert(pmu_batt_mv() >= 3964u && pmu_batt_mv() <= 4011u);
         /* A front-end frame can also report external resting ('r'). */
         send_battery_frame("%080r");
-        assert(pmu_i2c_read(0x4bu) == 0x03u);
+        assert(pmu_i2c_read(0x4bu) == 0x07u);
         assert(pmu_i2c_read(0x4cu) == 0x2bu && pmu_i2c_read(0x4du) == 0xc0u);
         s5l8702_mem_read(0x3cf00164u, 4, &chg);
         assert((chg & 0x10u) != 0u);
         send_battery_frame("%100u");
     }
 
+    /* 11g. A cable below 100 % must present charging at the plug edge, even
+     * while the kernel still says Discharging. A replug with Charging already
+     * known must latch the edge with MBCS2=0x23 at once. */
+    {
+        uint32_t pend = 0, chgpin = 0;
+        const char *dis = "{\"battery\":{\"percent\":50,\"status\":\"Discharging\","
+                          "\"charging\":false,\"full_latched\":false}}";
+        const char *chg = "{\"battery\":{\"percent\":50,\"status\":\"Charging\","
+                          "\"charging\":true,\"full_latched\":false}}";
+
+        g_test_cable = 0;
+        write_live_power_json(dis);
+        poll_live_power();
+        (void)pmu_i2c_read(0x4bu);            /* consume any old INT2 latch */
+        (void)pmu_i2c_read(0x04u);            /* clear INT3 */
+        (void)pmu_i2c_read(0x85u);            /* clear the earlier hold latch (INT6) */
+        s5l8702_mem_read(0x39a000acu, 4, &pend);
+        assert((pend & (1u << 3)) == 0u);
+
+        /* Plug: present cable below 100 % is charging, even while the kernel
+         * still says Discharging; the edge still reaches the guest. */
+        g_test_cable = 1;
+        write_live_power_json(dis);
+        poll_live_power();
+        s5l8702_mem_read(0x39a000acu, 4, &pend);
+        assert((pend & (1u << 3)) != 0u);
+        (void)pmu_i2c_read(0x4bu);            /* consumes INT2.EXT2ON2R */
+        assert(pmu_i2c_read(0x4cu) == 0x23u && pmu_i2c_read(0x4du) == 0xd0u);
+        s5l8702_mem_read(0x3cf00164u, 4, &chgpin);
+        assert((chgpin & 0x10u) == 0u);       /* charging: charger pin low */
+        s5l8702_mem_read(0x39a000acu, 4, &pend);
+        assert((pend & (1u << 3)) == 0u);
+
+        /* Kernel Charging while the cable stays in keeps the charging
+         * registers; the guest already saw the bolt on the plug edge. */
+        write_live_power_json(chg);
+        poll_live_power();
+        assert(pmu_i2c_read(0x4bu) == 0x07u);
+        assert(pmu_i2c_read(0x4cu) == 0x23u && pmu_i2c_read(0x4du) == 0xd0u);
+        s5l8702_mem_read(0x3cf00164u, 4, &chgpin);
+        assert((chgpin & 0x10u) == 0u);       /* charging: charger pin low */
+
+        /* Unplug and replug while the host already reports Charging: the
+         * rising edge itself carries MBCS2=0x23 and the low charger pin. */
+        g_test_cable = 0;
+        write_live_power_json(dis);
+        poll_live_power();
+        (void)pmu_i2c_read(0x4bu);
+        (void)pmu_i2c_read(0x04u);
+        write_live_power_json(chg);
+        g_test_cable = 1;
+        poll_live_power();
+        assert(pmu_i2c_read(0x03u) == 0x10u); /* INT2.EXT2ON2R */
+        assert(pmu_i2c_read(0x4cu) == 0x23u && pmu_i2c_read(0x4du) == 0xd0u);
+        s5l8702_mem_read(0x3cf00164u, 4, &chgpin);
+        assert((chgpin & 0x10u) == 0u);
+
+        g_test_cable = 0;
+        write_live_power_json(dis);
+        poll_live_power();
+        (void)pmu_i2c_read(0x4bu);
+        (void)pmu_i2c_read(0x85u);
+        setenv("PODIUM_POWER_JSON", "/nonexistent-s5l8702-test-power", 1);
+        g_test_cable = 1;
+        send_battery_frame("%100u");
+        (void)pmu_i2c_read(0x4bu);
+        (void)pmu_i2c_read(0x04u);
+    }
+
     test_hold_gating();
     test_mikey_headset();
     test_radio_jobs();
+
+    /* A movie owns I2S at the film rate. The guest may rewrite CLKCTL2 to
+     * 44.1 kHz while the picture runs; the DAC must stay at 48 kHz until
+     * the movie ends, or AAC decode and the picture clock split. */
+    s5l8702_set_movie_audio_rate(48000);
+    assert(g_last_audio_rate == 48000u);
+    codec_test_write(0x05u, 0x0bu);                      /* CLKCTL2 44.1 kHz */
+    s5l8702_set_movie_audio_rate(48000);                 /* housekeeping tick */
+    assert(g_last_audio_rate == 48000u);
+    s5l8702_set_movie_audio_rate(0);
+    assert(g_last_audio_rate == 44100u);
 
     puts("s5l8702 unit tests: PASS");
     /* The device-controller window counter is the only evidence that tells a

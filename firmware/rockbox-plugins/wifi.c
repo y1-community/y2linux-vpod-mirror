@@ -2,13 +2,14 @@
 
 /* Native Rockbox 4.0 (ipod6g) Wi-Fi settings plugin.
  *
- * Uses strictly Rockbox's themed UI primitives (gui_synclist, do_menu,
- * kbd_input, gui_syncyesno_run, splashf) so the plugin inherits the owner's
- * active Rockbox theme with zero custom LCD drawing. All host radio
- * operations run through wifi_model.h (hypercall 0x101). */
+ * Uses Rockbox's themed UI primitives (gui_synclist, do_menu,
+ * gui_syncyesno_run, splashf) and the theme-decorated Better Keyboard tray
+ * for passphrases, so the plugin inherits the owner's active Rockbox theme.
+ * All host radio operations run through wifi_model.h (hypercall 0x101). */
 
 #include "rb_api.h"
 #include "rb_radio.h"
+#include "better_keyboard.h"
 #include "wifi_model.h"
 #include <stddef.h>
 
@@ -23,7 +24,7 @@ enum wifi_row {
 static struct wifi_model g_model;
 static struct rb_gui_synclist g_list;
 /* Oversized beyond WIFI_PASS_MAX (63) so over-length input is caught and
- * reported instead of silently truncated by kbd_input(). */
+ * reported instead of silently truncated by the keyboard. */
 static char g_pass[80];
 
 /* Return total rows in the main list: Status, Scan Networks, and every
@@ -111,6 +112,36 @@ static void sync_list_view(struct rb_gui_synclist *list,
     rb->gui_synclist_draw(list);
 }
 
+/* Draw a host job's progress through Rockbox's own splash, keep the guest
+ * responsive, and allow Menu/Back to cancel. Returns 1 to keep waiting. */
+struct ui_progress {
+    const char *fallback;
+};
+
+static int ui_job_progress(int percent, const char *text, void *ctx)
+{
+    const struct ui_progress *p = (const struct ui_progress *)ctx;
+    const char *msg = (text && text[0]) ? text : p->fallback;
+    int action;
+
+    if (percent < 0)
+        percent = 0;
+    if (rb->splash_progress)
+        rb->splash_progress(percent, 100, "%s", msg);
+    else
+        rb->splashf(0, "%s", msg);
+    if (rb->get_action) {
+        action = rb->get_action(RB_CONTEXT_STD, RB_TIMEOUT_NOBLOCK);
+        if (action == RB_ACTION_STD_CANCEL)
+            return 0;
+    }
+    if (rb->sleep)
+        rb->sleep(RB_HZ / 5);
+    else if (rb->yield)
+        rb->yield();
+    return 1;
+}
+
 /* Toggle host Wi-Fi power with immediate progress splash and result notice. */
 static void do_power_toggle(void)
 {
@@ -127,12 +158,15 @@ static void do_power_toggle(void)
     }
 }
 
-/* Run a blocking access-point scan with an immediate progress splash.
- * Displays an error notice on failure or "No networks found" when empty. */
+/* Run an access-point scan as a host job, drawing progress in Rockbox's
+ * splash. Displays an error notice on failure or "No networks found". */
 static void do_scan_action(void)
 {
-    rb->splashf(0, "Scanning...");
-    if (!wifi_model_scan(&g_model)) {
+    struct ui_progress progress;
+
+    progress.fallback = "Y2 is scanning for Wi-Fi networks...";
+    rb->splashf(0, "%s", progress.fallback);
+    if (!wifi_model_scan_job(&g_model, ui_job_progress, &progress)) {
         rb->splashf(RB_HZ * 2, "%s",
                     g_model.notice[0] ? g_model.notice : "Scan failed");
     } else if (g_model.net_count == 0u) {
@@ -145,8 +179,13 @@ static void do_scan_action(void)
 static void do_connect_network(uint32_t net_idx, const char *ssid,
                                const char *password)
 {
-    rb->splashf(0, "Connecting to %s...", ssid);
-    if (wifi_model_connect(&g_model, net_idx, password)) {
+    struct ui_progress progress;
+    char start[96];
+
+    rb->snprintf(start, sizeof start, "Y2 is connecting to %s...", ssid);
+    progress.fallback = start;
+    rb->splashf(0, "%s", start);
+    if (wifi_model_connect_job(&g_model, net_idx, password, ui_job_progress, &progress)) {
         rb->splashf(RB_HZ * 2, "Connected to %s", ssid);
     } else {
         rb->splashf(RB_HZ * 2, "%s",
@@ -205,37 +244,76 @@ static enum rb_plugin_status handle_saved_network(uint32_t net_idx,
     return RB_PLUGIN_OK;
 }
 
-/* Prompt for a WPA passphrase via Rockbox's on-screen keyboard, validate its
- * length (8..63 bytes), connect, and wipe the passphrase buffer immediately. */
+/* Prompt for a WPA passphrase via Better Keyboard. An empty entry goes back
+ * to the network list. Otherwise the tray asks Connect, Change Password (keeps
+ * the text and reopens the keyboard) or Back to List. Connect validates the
+ * length (8..63 bytes) and joins; the passphrase is then wiped immediately. */
 static enum rb_plugin_status handle_secured_network(uint32_t net_idx,
                                                     const char *ssid)
 {
-    char err[96];
-    int ok;
+    const char *items[3] = { "Connect", "Change Password", "Back to List" };
+    char err[96], prompt[80];
+    int enter = 1, ok;
 
     rb_mem_zero(g_pass, (uint32_t)sizeof g_pass);
-    if (rb->kbd_input(g_pass, (int)sizeof g_pass, NULL) != 0) {
+    for (;;) {
+        if (enter) {
+            if (bk_input(g_pass, (int)sizeof g_pass, NULL) != 0 || !g_pass[0]) {
+                rb_mem_zero(g_pass, (uint32_t)sizeof g_pass);
+                return RB_PLUGIN_OK;
+            }
+        }
+        enter = 0;
+
+        {
+            struct rb_menu_item_ex menu;
+            struct rb_menu_callback_with_desc desc;
+            int menu_sel = 0;
+            int choice;
+
+            rb->snprintf(prompt, sizeof prompt, "Connect to %.60s?", ssid);
+            rb_init_stringlist_menu(&menu, &desc, prompt, items, 3u);
+            choice = rb->do_menu(&menu, &menu_sel, NULL, false);
+            if (choice == RB_MENU_ATTACHED_USB) {
+                rb_mem_zero(g_pass, (uint32_t)sizeof g_pass);
+                return RB_PLUGIN_USB_CONNECTED;
+            }
+            if (choice == 1) {
+                enter = 1; /* Change Password: reopen with the text kept */
+                continue;
+            }
+            if (choice != 0) { /* Back to List or Menu */
+                rb_mem_zero(g_pass, (uint32_t)sizeof g_pass);
+                return RB_PLUGIN_OK;
+            }
+        }
+
+        if (!wifi_model_validate_password(g_pass, err, (uint32_t)sizeof err)) {
+            rb_mem_zero(g_pass, (uint32_t)sizeof g_pass);
+            rb->splashf(RB_HZ * 2, "%s", err);
+            return RB_PLUGIN_OK;
+        }
+
+        {
+            struct ui_progress progress;
+            char start[96];
+
+            rb->snprintf(start, sizeof start, "Y2 is connecting to %s...", ssid);
+            progress.fallback = start;
+            rb->splashf(0, "%s", start);
+            ok = wifi_model_connect_job(&g_model, net_idx, g_pass, ui_job_progress, &progress);
+        }
+        /* Wipe the passphrase before waiting on the 2-second result splash. */
         rb_mem_zero(g_pass, (uint32_t)sizeof g_pass);
+
+        if (ok) {
+            rb->splashf(RB_HZ * 2, "Connected to %s", ssid);
+        } else {
+            rb->splashf(RB_HZ * 2, "%s",
+                        g_model.notice[0] ? g_model.notice : "Could not connect");
+        }
         return RB_PLUGIN_OK;
     }
-    if (!wifi_model_validate_password(g_pass, err, (uint32_t)sizeof err)) {
-        rb_mem_zero(g_pass, (uint32_t)sizeof g_pass);
-        rb->splashf(RB_HZ * 2, "%s", err);
-        return RB_PLUGIN_OK;
-    }
-
-    rb->splashf(0, "Connecting to %s...", ssid);
-    ok = wifi_model_connect(&g_model, net_idx, g_pass);
-    /* Wipe the passphrase before waiting on the 2-second result splash. */
-    rb_mem_zero(g_pass, (uint32_t)sizeof g_pass);
-
-    if (ok) {
-        rb->splashf(RB_HZ * 2, "Connected to %s", ssid);
-    } else {
-        rb->splashf(RB_HZ * 2, "%s",
-                    g_model.notice[0] ? g_model.notice : "Could not connect");
-    }
-    return RB_PLUGIN_OK;
 }
 
 /* Ask confirmation before joining an open unsaved network.

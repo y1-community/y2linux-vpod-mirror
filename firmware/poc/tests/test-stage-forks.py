@@ -30,10 +30,24 @@ def load_installer():
     return mod
 
 
-def make_zip(path: Path, payload: bytes, model: bytes = MODEL) -> dict[str, bytes]:
-    """Write a Rockbox-style zip and return {relative path: bytes}."""
+def ipod_file(payload: bytes, model: bytes = MODEL) -> bytes:
+    """rockbox.ipod: the checksum (body plus the model's number), the tag, the body."""
+    number = {b"ipvd": 5, b"ip6g": 71}[model]
+    return struct.pack(">I", sum(payload) + number) + model + payload
+
+
+def info_file(version: bytes, ipod: bytes) -> bytes:
+    """rockbox-info.txt as a build writes it, as far as the checks read it."""
+    return b"Target: test\nVersion: %s\nBinary: rockbox.ipod\nBinary size: %d\n" % (version, len(ipod))
+
+
+def make_zip(path: Path, payload: bytes, model: bytes = MODEL, extra=None) -> dict[str, bytes]:
+    """Write a Rockbox-style zip and return {relative path: bytes}. The
+    payload doubles as the build's version text."""
+    ipod = ipod_file(payload, model)
     files = {
-        "rockbox.ipod": b"\1\2\3\4" + model + payload,
+        "rockbox.ipod": ipod,
+        "rockbox-info.txt": info_file(payload, ipod),
         "codecs/a.codec": b"codec-a",
         "codecs/deep/b.codec": b"codec-b",
         # A plugin header ("RocK" magic) the shim copies its API fields from.
@@ -42,6 +56,7 @@ def make_zip(path: Path, payload: bytes, model: bytes = MODEL) -> dict[str, byte
         "wps/theme.cfg": payload + b".cfg",
         "fonts/f.fnt": b"font",
     }
+    files.update(extra or {})
     with zipfile.ZipFile(path, "w") as z:
         for rel, data in files.items():
             z.writestr(".rockbox/" + rel, data)
@@ -54,7 +69,7 @@ def shims(installer, files: dict[str, bytes]) -> set[str]:
     """The plugin shims from_rockbox adds when the build has a plugin to copy."""
     if "rocks/apps/tool.rock" not in files:
         return set()
-    return {"rocks/apps/" + name for name in installer.rockbox_plugins.PLUGINS}
+    return {"rocks/apps/" + name for name in {*installer.rockbox_plugins.PLUGINS, *installer.ROCKBOX_GENERATED_FALLBACK}}
 
 
 def read_tree(root: Path) -> set[str]:
@@ -72,7 +87,9 @@ def main() -> None:
         tmp = Path(tmp)
         zip1, zip2 = tmp / "podbox.zip", tmp / "rockpod.zip"
         files1 = make_zip(zip1, b"PODBOX")
-        files2 = make_zip(zip2, b"ROCKPOD")
+        files2 = make_zip(zip2, b"ROCKPOD", extra={
+            "themes/Themify_2.cfg": b"wps: /.rockbox/wps/Themify_2.wps\n",
+        })
 
         stage = tmp / "stage"
         installer.stage_rockbox_builds(stage, [f"podbox={zip1}=PodBox|A FORK", f"rockpod={zip2}"])
@@ -83,9 +100,17 @@ def main() -> None:
             folder = disk / f".rockbox-{ident}"
             if not folder.is_dir():
                 fail(f"{ident}: no .rockbox-{ident} folder was staged")
-            got, want = read_tree(folder), set(files) | shims(installer, files)
+            got = read_tree(folder)
+            want = set(files) | shims(installer, files)
+            # RockPod's zip has no config of its own: its bundled theme is
+            # selected as the new folder's config.
+            if ident == "rockpod":
+                want.add("config.cfg")
             if got != want:
                 fail(f"{ident}: staged {sorted(got)} want {sorted(want)}")
+            if ident == "rockpod":
+                if (folder / "config.cfg").read_bytes() != files["themes/Themify_2.cfg"]:
+                    fail("rockpod: bundled theme was not selected as config")
             if (folder / "rockbox.ipod").read_bytes()[HEADER:] != files["rockbox.ipod"][HEADER:]:
                 fail(f"{ident}: the folder's rockbox.ipod is not the build's")
 
@@ -105,6 +130,19 @@ def main() -> None:
         if (stage / "data/podium/rb/rockpod/label").read_text() != "rockpod\nROCKBOX BUILD\n":
             fail("rockpod's default label is wrong")
 
+            # The build's synthetic plugin ABI matches no native add-on, so
+            # every visible add-on must be a generated hypercall plugin with
+            # the synthetic build's own header.
+            for name in ("bluetooth.rock", "wi-fi.rock", "audio_output.rock",
+                         "youtube_music.rock", "report_bug.rock"):
+                data = (folder / "rocks/apps" / name).read_bytes()
+                words = struct.unpack("<7I", data[:28])
+                if words[0] != 0x526F634B or words[1] != 0x01020304 or words[2] != 0x40000000:
+                    fail(f"{ident}: {name} does not carry the build's plugin header")
+                if not (words[3] == words[2] + 56 and words[4] == words[2] + 32 and
+                        words[5] == words[2] + 28 and words[6] == 0x100):
+                    fail(f"{ident}: {name} has a malformed hypercall plugin header")
+
         # Staging forks must not create or overwrite the stock folder: the
         # stock build's files come from its own zip.
         if (disk / ".rockbox").exists():
@@ -121,6 +159,37 @@ def main() -> None:
             fail("a build for another iPod model was accepted")
         if (tmp / "wrong-stage").exists() and any((tmp / "wrong-stage").rglob("*")):
             fail("a refused build left files behind")
+
+        # Files of two builds in one zip are refused, whichever file is the
+        # odd one: such a folder starts and then skips every song. A damaged
+        # firmware and a zip that does not name its build are refused too.
+        own, release = ipod_file(b"..BUILD-261222.."), ipod_file(b"..BUILD-260801..")
+        good = info_file(b"BUILD-261222", own)
+        for what, ipod, info in (
+                ("the firmware of another build", release, good),
+                ("a firmware of another size", ipod_file(b"..BUILD-261222....."), good),
+                ("a damaged firmware", own[:-1] + b"!", good),
+                ("no version", own, b"Target: test\n"),
+                ("no rockbox-info.txt", own, None)):
+            mixed = tmp / "mixed.zip"
+            with zipfile.ZipFile(mixed, "w") as z:
+                z.writestr(".rockbox/rockbox.ipod", ipod)
+                z.writestr(".rockbox/codecs/a.codec", b"codec")
+                if info is not None:
+                    z.writestr(".rockbox/rockbox-info.txt", info)
+            try:
+                installer.from_rockbox(mixed, tmp / "mixed-stage")
+            except SystemExit:
+                pass
+            else:
+                fail(f"a zip with {what} was accepted")
+            if (tmp / "mixed-stage").exists():
+                fail(f"a zip with {what} left files behind")
+        with zipfile.ZipFile(tmp / "whole.zip", "w") as z:
+            z.writestr(".rockbox/rockbox.ipod", own)
+            z.writestr(".rockbox/rockbox-info.txt", good)
+        if installer.from_rockbox(tmp / "whole.zip", tmp / "whole-stage") != own[HEADER:]:
+            fail("a whole build was not staged")
 
     print("test-stage-forks: ok")
 

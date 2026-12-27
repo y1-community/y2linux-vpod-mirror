@@ -9,6 +9,7 @@ and stays with the file.
 |---|---|---|
 | `firmware/runner/` — `armemu.c/.h`, `cpu.c`, `dev.h`, `dev_backlight.c`, `dev_bcm.c`, `dev_dma.c`, `dev_gpio.c`, `dev_i2c.c`, `dev_i2s.c`, `dev_ide.c`, `dev_soc.c`, `frameout.c/.h`, `hostprof.c/.h`, `identify_data.h`, `interp.c/.h`, `jit.c/.h`, `machine.c/.h`, `main.c`, `prio.h`, `privtrap.c/.h`, `pv.c/.h`, `runner.h`, `timeconv.h`, `vcpu.c/.h`, `vdisk.c/.h` (35 files) | Derived from the native runner (`native-runner/src`) of retailos-y1, Copyright (c) spirk0, https://github.com/spirk0/retailos-y1. Imported 2026-12-01 and modified since; the changes and their dates are in this repository's history. | GPL-2.0 (`licenses/GPL-2.0.txt`). The runner program built from these files (`runner-y2`) is distributed under GPL-2.0 as a whole. |
 | `firmware/runner/dev_bcm.c` (VideoCore mailbox offsets and gencmd name table) | The same table appears in the iPod Video VideoCore model of qemu-ipod-classic (`hw/arm/ipod_video/ipod_video_vc.c`). | GPL-2.0 |
+| Hardware & runtime research (no source files copied into `firmware/runner/` except as listed above) | vPod builds on the research and findings of **qemu-ipod-classic** (David Montero Crespo, https://github.com/davidmonterocrespo24/qemu-ipod-classic, GPL-2.0), **retailos-y1** (spirk0, https://github.com/spirk0/retailos-y1, GPL-2.0), **fliwheel** (xXJSONDeruloXx, https://github.com/xXJSONDeruloXx/fliwheel, GPL-3.0 — click-wheel game runtime research), and **clicky** (daniel5151, https://github.com/daniel5151/clicky — PP502x iPod emulator research; no licence file declared in repo root), **Chikuma** (manz, https://chikuma.ringum.net — clean-room documentation of iPod classic hardware and firmware, with x17 and sosumi), and **Hemant Kumar** (https://terminalbytes.com/reverse-engineering-ipod-classic-mikey-chip — reverse engineering of the Mikey headphone remote and microphone chip at I2C 0x72 and the Rockbox `mikey-6g.c` driver). | Reference/research only; derived runner files carry their own licences above. |
 | `firmware/runner/raw_gadget.h` | Linux kernel UAPI header, the Linux kernel authors | GPL-2.0 WITH Linux-syscall-note |
 | `firmware/runner/minimp3.h` | minimp3, unmodified (`licenses/minimp3.LICENSE`, file sha256 `5fb296a790734772b65a5514438cc06d14f24e539c13475ff2a7f737681c82c0`) | CC0 1.0 |
 | `firmware/runner/faad/*.o` | FAAD2 AAC decoder objects, built for ARM EABI5 hard-float by nugget-y1 (Copyright (c) 2026 norocoral, MIT build wrapper); vendored from `nugget-y1-main/video/faad_objs` on 2026-12-12. FAAD2 is Copyright (C) 2003-2005 M. Bakker and contributors, https://github.com/knik0/faad2. | GPL-2.0 (`licenses/GPL-2.0.txt`) |
@@ -16,6 +17,8 @@ and stays with the file.
 | `firmware/poc/podium-ui-font.h`, `assets/fonts/source-sans-3-*.woff2` | Source Sans 3, Adobe; tables rendered by `make-ui-font.py` | SIL Open Font License 1.1 |
 | `firmware/poc/podium-font.h` | Bitmaps rendered from an OFL monospace font; notice in the file | SIL Open Font License 1.1 |
 | `repriseOS-extensions/` | RepriseOS extensions, Copyright (C) lgreitis and RepriseOS contributors. `repriseOS-extensions/NOTICE` credits each extension's authors (lgreitis, Alex Ball, brilliant-alien, RaduTek, kayboll) and the Rockbox DSP authors whose files it ports (Thom Johansen, Bertrik Sikken, Michael Sevakis, Jeffrey Goode, Chiwen Chang). The extension and theme sources are also distributed in RevisionOS, Copyright (C) 0xAu and contributors, which credits RevolaOS for the extension loader, theme compiler and first-party extensions. Extensions added here (Bluetooth and Wi-Fi) are this project's own and share the folder's licence. | GPL-3.0-only (`repriseOS-extensions/COPYING`); files ported from Rockbox stay GPL-2.0-or-later |
+| `www/assets/y2.webp`, `www/assets/y2-611.webp` (the four symbols on the click wheel) and the round OK sign of our menus and extensions | Solar, the y1-community and its contributors; `github.com/y1-community/solar`, commit `f46ff96`, `app/src/main/assets/y1/btn_*.png`, scaled and recoloured (`licenses/solar.LICENSE`) | Apache-2.0 |
+| `www/assets/y2.webp`, `www/assets/y2-611.webp` (the silver player itself) | Product picture of the Y2, Copyright Innioasis; cut out, its screen emptied and its wheel symbols replaced (`tools/site/y2.py`). Shown to identify the player; not covered by this project's licence | Innioasis' |
 | `firmware/guest/classic-2.0.5/reprise.bin`, `firmware/guest/classic-2.0.5/extensions/*.rvx` (except `bluetooth.rvx` and `reprise-update.rvx`, built here) | RepriseOS v0.5.3, Copyright (C) lgreitis and RepriseOS contributors; the body is Apple's 2.0.5 OS with RepriseOS's patches, so its Apple parts stay Apple's | GPL-3.0-only for the RepriseOS parts; source in the RepriseOS repository |
 | `firmware/guest/classic-2.0.5/osos.bin` | iPod classic OS 2.0.5, Copyright Apple Inc. | Apple's |
 | `games/reprise/*.zip` | RepriseOS homebrew releases; each package carries its own licence files (Doom includes the Freedoom campaigns) | As stated in each package |
@@ -42,8 +45,9 @@ and stays with the file.
 | `.agents/skills/humanizer/` | Humanizer, Copyright (c) 2025 Siqi Chen; `github.com/blader/humanizer`, path `skills/humanizer`, commit `a7d8ee075f06e624024beac0d4485b179a5e16ab`; `LICENSE` copied into the folder | MIT |
 | `.agents/skills/i-have-adhd/` | i-have-adhd, Copyright (c) 2026 Ayoub Ghriss; `github.com/ayghri/i-have-adhd`, path `skills/i-have-adhd`, commit `658a9d0ff51e087300d864d8fa3569426337f997`; `LICENSE` copied into the folder | MIT |
 
-`.agents/skills/vpod-mission/` and `.agents/skills/ipod-hardware/` are this
-project's own work; each carries a copy of `licenses/GPL-2.0.txt`.
+`.agents/skills/vpod-mission/`, `.agents/skills/ipod-hardware/` and the four
+developer guides `.agents/skills/y2-*/` are this project's own work; each carries a
+copy of `licenses/GPL-2.0.txt`.
 Third-party skills installed only in the user-level mirrors and not in this
 repository: `~/.agents/skills/find-skills` from `github.com/vercel-labs/skills`
 (MIT) and the six REA companion skills (`rea-analysis-optimization`,
@@ -57,7 +61,9 @@ for unpacking:
 - the iPod Video firmware (from an Apple .ipsw), copyright Apple Inc.;
 - the iPod classic 2.0.5 OS and RepriseOS (see the rows above);
 - Rockbox builds for the iPod Video and the iPod classic, copyright the
-  Rockbox contributors, GPL-2.0-or-later;
+  Rockbox contributors, GPL-2.0-or-later, and the iPod classic Rockbox forks
+  PodBox (Anthony Fletcher, github.com/anthonyfletcher/podbox) and RockPod
+  (nuxcodes, github.com/nuxcodes/rockpod), GPL-2.0;
 - Wi-Fi, Bluetooth, FM and modem firmware for the MT6582 from the stock
   Innioasis Y2 system image, copyright MediaTek Inc. and Innioasis;
 - the Y2Linux release it extends, including its Linux kernel (copyright Linus

@@ -4,23 +4,16 @@
  * and, outside a host test, its drawing and input on a canvas screen. */
 
 #include "keyboard.h"
+#include "sets.h"
+#include "rv_api.h"
+#include "button-glyphs.h"
+#include "ipod_page.h"
 #include <stddef.h>
 
 /* libgcc keeps its 32-bit divide helper in the same object as the 64-bit
  * divide-by-zero stub, which calls raise. This extension never divides by
  * zero; the weak stub lets the freestanding link resolve without a libc. */
 __attribute__((weak)) void raise(int sig) { (void)sig; }
-
-/* Each page's characters, in the order the wheel visits them. Together they
- * are every printable ASCII character but the space, which has its own key. */
-static const char *const page_chars[KB_PAGE_COUNT] = {
-    "abcdefghijklmnopqrstuvwxyz",
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
-    "1234567890-_.@!?#$%&*+=/\\:;,'\"()[]{}<>^~`|",
-};
-
-/* A page switch is named after the page it opens. */
-static const char *const page_names[KB_PAGE_COUNT] = {"abc", "ABC", "123"};
 
 static uint32_t text_len(const char *s)
 {
@@ -31,12 +24,34 @@ static uint32_t text_len(const char *s)
     return n;
 }
 
-void kb_reset(struct kb *k, int secret)
+/* The sets come from better-keyboard/sets.c, the same table as the RepriseOS
+ * Better Keyboard extension, Rockbox's plugin and Iridium's entry tray. */
+static enum keyboard_kind kind_of(const struct kb *k)
+{
+    return k->kind == KB_FIND ? KEYBOARD_SEARCH : KEYBOARD_TEXT;
+}
+
+static uint32_t set_of(const struct kb *k)
+{
+    if (k->kind == KB_FIND)
+        return k->page == KB_UPPER ? 0 : 1; /* ABC, then 123 */
+    return k->page < KB_PAGE_COUNT ? k->page : 0;
+}
+
+static const char *chars_of(const struct kb *k)
+{
+    return set_characters(kind_of(k), set_of(k));
+}
+
+void kb_reset(struct kb *k, enum kb_kind kind)
 {
     kb_wipe(k);
-    k->page = KB_LOWER;
-    k->secret = secret ? 1 : 0;
+    k->page = kind == KB_FIND ? KB_UPPER : KB_LOWER;
+    k->kind = (uint8_t)kind;
     k->key = 0;
+    k->scroll = 0;
+    k->appear = kind == KB_FIND ? 0 : KB_ANIM_FRAMES;
+    k->dark = 0;
 }
 
 void kb_wipe(struct kb *k)
@@ -50,41 +65,19 @@ void kb_wipe(struct kb *k)
         p[i] = 0;
     k->len = 0;
     k->reveal = 0;
+    k->confirm_armed = 0;
 }
 
 uint32_t kb_char_count(const struct kb *k)
 {
-    return text_len(page_chars[k->page < KB_PAGE_COUNT ? k->page : KB_LOWER]);
+    return text_len(chars_of(k));
 }
 
 uint32_t kb_key_count(const struct kb *k)
 {
-    return kb_char_count(k) + KB_SPECIAL_COUNT;
-}
-
-/* The page a switch key opens: the pages other than the current one, in
- * order, so the A key on the upper-case page returns to lower case. */
-static uint8_t switch_target(const struct kb *k, int which)
-{
-    uint8_t found = 0, page;
-
-    for (page = 0; page < KB_PAGE_COUNT; page++) {
-        if (page == k->page)
-            continue;
-        if (found++ == which)
-            return page;
-    }
-    return KB_LOWER;
-}
-
-/* A search has no key for capitals: it does not care, and its letters show as
- * capitals already, as on the Search page. */
-static int key_hidden(const struct kb *k, uint32_t key)
-{
-    uint32_t chars = kb_char_count(k);
-
-    return !k->secret && key >= chars && key - chars <= KB_SWITCH_B &&
-           switch_target(k, (int)(key - chars)) == KB_UPPER;
+    /* Search has only the space key after its characters (Previous deletes,
+     * Next/Accept finishes); text entry has space, delete and Done. */
+    return kb_char_count(k) + (k->kind == KB_FIND ? 1 : KB_SPECIAL_COUNT);
 }
 
 const char *kb_key_label(const struct kb *k, uint32_t key, char buf[2])
@@ -92,16 +85,14 @@ const char *kb_key_label(const struct kb *k, uint32_t key, char buf[2])
     uint32_t chars = kb_char_count(k);
 
     if (key < chars) {
-        buf[0] = page_chars[k->page][key];
+        buf[0] = chars_of(k)[key];
         buf[1] = 0;
         return buf;
     }
-    switch (key - chars) {
-    case KB_SWITCH_A: return page_names[switch_target(k, 0)];
-    case KB_SWITCH_B: return page_names[switch_target(k, 1)];
-    case KB_SPACE: return "Space";
-    case KB_DELETE: return "Delete";
-    case KB_ENTER: return "Done";
+    switch (set_key(kind_of(k), set_of(k), key)) {
+    case KEY_SPACE: return "space";
+    case KEY_DELETE: return "delete";
+    case KEY_DONE: return "Done";
     default: return "";
     }
 }
@@ -115,9 +106,8 @@ int kb_wheel(struct kb *k, int delta)
         next = 0;
     if (next > last)
         next = last;
-    if (key_hidden(k, (uint32_t)next))
-        next += delta > 0 ? 1 : -1;
     k->reveal = 0;
+    k->confirm_armed = 0;
     if ((uint16_t)next == k->key)
         return KB_UNCHANGED;
     k->key = (uint16_t)next;
@@ -154,28 +144,97 @@ int kb_clear(struct kb *k)
 int kb_press(struct kb *k)
 {
     uint32_t chars = kb_char_count(k);
-    uint32_t special;
 
-    if (k->key < chars)
-        return kb_type(k, page_chars[k->page][k->key]);
-    special = k->key - chars;
-    switch (special) {
-    case KB_SWITCH_A:
-    case KB_SWITCH_B:
-        /* The new page starts at its first character, with the strip. */
-        k->page = switch_target(k, special == KB_SWITCH_A ? 0 : 1);
-        k->key = 0;
-        k->reveal = 0;
-        return KB_CHANGED;
-    case KB_SPACE:
+    if (k->key < chars) {
+        char c = chars_of(k)[k->key];
+        int r;
+
+        if (k->kind == KB_FIND)
+            return kb_type(k, c >= 'A' && c <= 'Z' ? (char)(c + 'a' - 'A') : c);
+        r = kb_type(k, c);
+        /* One capital, then back to abc, matching Iridium name entry. */
+        if (k->page == KB_UPPER && c >= 'A' && c <= 'Z')
+            k->page = KB_LOWER;
+        return r;
+    }
+    switch (set_key(kind_of(k), set_of(k), k->key)) {
+    case KEY_SPACE:
         return kb_type(k, ' ');
-    case KB_DELETE:
+    case KEY_DELETE:
         return kb_delete(k);
-    case KB_ENTER:
+    case KEY_DONE:
         k->reveal = 0;
         return KB_DONE;
     default:
         return KB_UNCHANGED;
+    }
+}
+
+int kb_next_page(struct kb *k)
+{
+    if (k->kind == KB_FIND)
+        k->page = k->page == KB_UPPER ? KB_DIGITS : KB_UPPER;
+    else
+        k->page = (uint8_t)((k->page + 1) % KB_PAGE_COUNT);
+    k->key = 0;
+    k->scroll = 0;
+    k->reveal = 0;
+    k->confirm_armed = 0;
+    return KB_CHANGED;
+}
+
+/* The buttons of Iridium's text entry: Play/Pause changes the set, Previous
+ * deletes (long clears), Next confirms on release. Firing KB_DONE on release
+ * keeps the matching ButtonUp inside this canvas so it never leaks to media
+ * playback when the caller pops or covers the screen. Only Menu goes to the
+ * system, which closes the screen. */
+int kb_input(struct kb *k, const struct rv_input *input)
+{
+    switch (input->kind) {
+    case RV_INPUT_WHEEL:
+        return kb_wheel(k, page_steps(input));
+    case RV_INPUT_PRESS:
+        switch (input->button) {
+        case RV_BUTTON_CENTER:
+            if (k->kind != KB_FIND && k->key == kb_char_count(k) + KB_ENTER) {
+                k->confirm_armed = 1;
+                k->reveal = 0;
+                return KB_UNCHANGED;
+            }
+            k->confirm_armed = 0;
+            return kb_press(k);
+        case RV_BUTTON_PREVIOUS:
+            k->confirm_armed = 0;
+            return kb_delete(k);
+        case RV_BUTTON_NEXT:
+            if (k->kind == KB_FIND)
+                return kb_type(k, ' ');
+            k->confirm_armed = 1;
+            k->reveal = 0;
+            return KB_UNCHANGED;
+        case RV_BUTTON_PLAY:
+            return kb_next_page(k);
+        default:
+            return KB_IGNORED; /* Menu: the system closes the screen */
+        }
+    case RV_INPUT_LONG_PRESS:
+        k->confirm_armed = 0;
+        if (input->button == RV_BUTTON_PREVIOUS)
+            return kb_clear(k);
+        return input->button == RV_BUTTON_MENU ? KB_IGNORED : KB_UNCHANGED;
+    case RV_INPUT_RELEASE:
+        if (input->button == RV_BUTTON_MENU)
+            return KB_IGNORED;
+        if ((input->button == RV_BUTTON_NEXT || input->button == RV_BUTTON_CENTER) &&
+            k->confirm_armed) {
+            k->confirm_armed = 0;
+            return KB_DONE;
+        }
+        return KB_UNCHANGED;
+    case RV_INPUT_HOLD:
+        return KB_UNCHANGED;
+    default:
+        return KB_IGNORED;
     }
 }
 
@@ -186,7 +245,7 @@ void kb_display(const struct kb *k, char *out, uint32_t capacity)
     if (!out || !capacity)
         return;
     for (i = 0; i < k->len && i + 1 < capacity; i++) {
-        int hidden = k->secret && !(k->reveal && i + 1 == k->len);
+        int hidden = k->kind == KB_SECRET && !(k->reveal && i + 1 == k->len);
         out[i] = hidden ? '*' : k->text[i];
     }
     out[i] = 0;
@@ -208,19 +267,19 @@ void kb_display(const struct kb *k, char *out, uint32_t capacity)
 #define PIC_LENS_LEFT 0x0dad018au    /* 6 x 26, then its middle and right */
 
 /* The tray's place, measured on the Search page: 280 pixels wide, the picture ends
- * with the screen, field and strip 22 below its top. */
+ * with the screen, field and strip 21 below its top. */
 #define TRAY_WIDTH 280
 #define TRAY_UP 80
-#define TRAY_INSET 22
+#define TRAY_INSET 21
 #define TRAY_ROW 26
-#define FIELD_X 8       /* from the tray's left edge */
-#define FIELD_WIDTH 65  /* the Search page's field */
+#define FIELD_X 7       /* from the tray's left edge */
+#define FIELD_WIDTH 67  /* the Search page's field */
 #define FIELD_WIDE 150  /* a password's: it has to be read back */
-#define STRIP_GAP 12    /* between field and strip */
-#define STRIP_END 5     /* from the strip to the tray's right edge */
-#define KEY_PAD 3       /* on each side of a letter */
+#define STRIP_GAP 10    /* between field and strip */
+#define STRIP_END 7     /* from the strip to the tray's right edge */
+#define KEY_PAD 2       /* on each side of a letter; the lens has as much again */
 #define KEY_DRAWN 16    /* a key with a drawn sign */
-#define KB_CARET 1
+#define KB_BLINK_MS 280 /* the cursor is seen and not seen this long */
 
 static const void *picture(uint32_t id)
 {
@@ -243,19 +302,13 @@ static void block(int x, int y, int width, int height, rv_color color)
     rv_gfx_fill(&r, color);
 }
 
-/* The keys after the letters are signs, drawn here because the firmware's keyboard
- * has none: a space bar, a delete arrow and a return arrow. `x` is the key's left. */
+/* The keys after the characters are a lowercase "space" label, a delete
+ * arrow and a return arrow, as Iridium's tray draws them. `x` is the key's left. */
 static void draw_sign(int which, int x, int y, rv_color c)
 {
     int i;
 
     x += 3;
-    if (which == KB_SPACE) {
-        block(x, y + 15, 10, 1, c);
-        block(x, y + 12, 1, 3, c);
-        block(x + 9, y + 12, 1, 3, c);
-        return;
-    }
     for (i = 0; i < 4; i++) /* the arrow's head, pointing left */
         block(x + i, y + 13 - i, 1, 2 * i + 1, c);
     block(x + 4, y + 13, 6, 1, c);
@@ -265,114 +318,310 @@ static void draw_sign(int which, int x, int y, rv_color c)
         block(x + 9, y + 10, 1, 7, c);
 }
 
-/* The label as the strip shows it: capitals in a search. */
-static const char *strip_label(const struct kb *k, uint32_t key, char out[4])
+/* The label as the strip shows it: the page's own case (abc, ABC), or the
+ * full lowercase word (space, delete, Done), as Iridium's tray draws it. */
+static const char *strip_label(const struct kb *k, uint32_t key, char out[8])
 {
     char one[2];
     const char *label = kb_key_label(k, key, one);
     int i;
 
-    for (i = 0; i < 3 && label[i]; i++)
-        out[i] = !k->secret && label[i] >= 'a' && label[i] <= 'z' ? (char)(label[i] - 32) : label[i];
+    for (i = 0; i < 7 && label[i]; i++)
+        out[i] = label[i];
     out[i] = 0;
     return out;
 }
 
 static int key_width(const struct kb *k, uint32_t key)
 {
-    char buf[4];
+    char buf[8];
 
-    if (key_hidden(k, key))
-        return 0;
-
-    if (key >= kb_char_count(k) + KB_SPACE)
+    if (k->kind != KB_FIND && key >= kb_char_count(k) + KB_DELETE)
         return KEY_DRAWN;
-    return rv_gfx_measure(RV_FONT_TITLE, strip_label(k, key, buf)) + 2 * KEY_PAD;
+    return page_measure(PAGE_KEY, strip_label(k, key, buf)) + 2 * KEY_PAD;
 }
 
-void kb_head(uint32_t tile, const char *title, const char *line, int width)
-{
-    int x = tile ? 65 : 12;
+/* One button name in written text: {BACK}, {OK}, {WHEEL}, {PREV}, {NEXT},
+ * {PLAY}. Words stay text; only the printed button is drawn as its glyph. */
+struct button_token { const char *text; int glyph; };
+static const struct button_token button_tokens[] = {
+    { "{BACK}", RV_GLYPH_BACK }, { "{OK}", RV_GLYPH_OK }, { "{WHEEL}", RV_GLYPH_WHEEL },
+    { "{PREV}", RV_GLYPH_PREV }, { "{NEXT}", RV_GLYPH_NEXT }, { "{PLAY}", RV_GLYPH_PLAY },
+};
 
-    if (tile)
-        rv_gfx_bmap(0, 0, picture(tile));
-    rv_gfx_text(x, 9, RV_FONT_TITLE, rv_gfx_color(RV_COLOR_TEXT), title);
-    rv_gfx_text(x, 28, RV_FONT_TEXT, rv_gfx_color(RV_COLOR_DIM), line);
+static int button_token_at(const char *s, int *glyph)
+{
+    for (unsigned i = 0; i < sizeof button_tokens / sizeof button_tokens[0]; i++) {
+        const char *t = button_tokens[i].text;
+        int n = 0;
+        while (t[n] && s[n] == t[n])
+            n++;
+        if (!t[n]) {
+            *glyph = button_tokens[i].glyph;
+            return n;
+        }
+    }
+    return 0;
+}
+
+static int glyph_height(int line_h)
+{
+    int h = line_h > 4 ? line_h - 2 : 12;
+    if (h < 10)
+        h = 10;
+    if (h > 14)
+        h = 14;
+    return h;
+}
+
+static int button_glyph_width(int glyph, int h)
+{
+    const struct rv_btn_glyph *g = &RV_BTN[glyph];
+    return (g->w * h + g->h / 2) / g->h;
+}
+
+/* Draw one solar glyph in `ink`, batching runs of equal alpha per row. */
+static void draw_button_glyph(int glyph, int x, int y, int h, rv_color ink)
+{
+    const struct rv_btn_glyph *g = &RV_BTN[glyph];
+    int w = button_glyph_width(glyph, h);
+    rv_color rgb = ink & 0x00ffffffu;
+
+    for (int row = 0; row < h; row++) {
+        const uint8_t *src = g->data + (row * g->h / h) * g->w;
+        int col = 0;
+        while (col < w) {
+            uint8_t a = src[col * g->w / w];
+            int start = col++;
+            while (col < w && src[col * g->w / w] == a)
+                col++;
+            if (a >= 8) {
+                struct rv_rect r = { (int16_t)(x + start), (int16_t)(y + row),
+                                     (int16_t)(col - start), 1 };
+                rv_gfx_fill(&r, rgb | ((rv_color)a << 24));
+            }
+        }
+    }
+}
+
+static int rich_draw(int x, int y, uint8_t font, rv_color color, const char *s)
+{
+    char run[192];
+    int n = 0, lh = rv_gfx_line_height(font), gh, gy;
+
+    if (lh <= 0)
+        lh = 14;
+    gh = glyph_height(lh);
+    gy = y + (lh - gh) / 2;
+
+    while (*s) {
+        int glyph, take = button_token_at(s, &glyph);
+        if (take) {
+            if (n) {
+                run[n] = 0;
+                rv_gfx_text(x, y, font, color, run);
+                x += rv_gfx_measure(font, run);
+                n = 0;
+            }
+            draw_button_glyph(glyph, x, gy, gh, color);
+            x += button_glyph_width(glyph, gh) + 1;
+            s += take;
+        } else {
+            if (n < (int)sizeof run - 1)
+                run[n++] = *s;
+            s++;
+        }
+    }
+    if (n) {
+        run[n] = 0;
+        rv_gfx_text(x, y, font, color, run);
+        x += rv_gfx_measure(font, run);
+    }
+    return x;
+}
+
+void kb_head(const char *title, const char *line, int width)
+{
+    page_text(PAGE_TITLE, 12, 10, rv_gfx_color(RV_COLOR_TEXT), title);
+    rich_draw(12, 28, RV_FONT_TEXT, rv_gfx_color(RV_COLOR_DIM), line);
     block(0, 54, width, 1, rv_gfx_color(RV_COLOR_SEPARATOR));
 }
 
-void kb_draw(struct kb *k, int width, int height)
+static struct rv_rect strip_at, field_at;
+
+const struct rv_rect *kb_strip(void)
+{
+    return &strip_at;
+}
+
+static void blink(void *arg)
+{
+    struct kb *k = arg;
+
+    k->dark ^= 1;
+    rv_ui_invalidate(k->owner, &field_at);
+}
+
+static void strip_again(void *arg)
+{
+    struct kb *k = arg;
+
+    k->strip = NULL;
+    rv_ui_invalidate(k->owner, &strip_at);
+}
+
+static void rise(void *arg)
+{
+    struct kb *k = arg;
+
+    k->appear--;
+    rv_ui_invalidate(k->owner, NULL);
+    if (!k->appear)
+        rv_timer_cancel(k->owner, &k->rise);
+}
+
+void kb_appear(struct kb *k)
+{
+    k->appear = KB_ANIM_FRAMES;
+}
+
+void kb_show(struct kb *k, rv_extension_handle self)
+{
+    kb_hide(k);
+    page_letters(set_characters(KEYBOARD_TEXT, 2));
+    page_letters(NULL);
+    k->owner = self;
+    k->dark = 0;
+    k->blink = rv_timer_start(self, KB_BLINK_MS, 1, blink, k);
+    if (k->appear)
+        k->rise = rv_timer_start(self, KB_ANIM_STEP, 1, rise, k);
+}
+
+void kb_hide(struct kb *k)
+{
+    rv_timer_cancel(k->owner, &k->blink);
+    rv_timer_cancel(k->owner, &k->strip);
+    rv_timer_cancel(k->owner, &k->rise);
+    k->appear = 0;
+}
+
+void kb_draw_tray(struct kb *k, int width, int height)
 {
     const rv_color white = rv_gfx_stock_text(0xffffffffu), black = rv_gfx_stock_text(0xff000000u);
-    int field_w = k->secret ? FIELD_WIDE : FIELD_WIDTH;
-    int tray = (width - TRAY_WIDTH) >> 1, y = height - TRAY_UP;
+    int field_w = k->kind == KB_SECRET ? FIELD_WIDE : FIELD_WIDTH;
+    int slide = 0;
+    int tray = (width - TRAY_WIDTH) >> 1, y;
+
+    /* The pop-up: the tray starts below the screen and rises to its place in
+     * KB_ANIM_FRAMES frames, eased out as the Search page's tray opens. */
+    if (k->appear) {
+        int t = KB_ANIM_FRAMES - (int)k->appear + 1;
+        int e;
+        if (t < 1) t = 1;
+        if (t > KB_ANIM_FRAMES) t = KB_ANIM_FRAMES;
+        e = 64 - (KB_ANIM_FRAMES - t) * (KB_ANIM_FRAMES - t); /* quad-out, x64 */
+        slide = (TRAY_UP * (64 - e) + 32) / 64;
+    }
+    y = height - TRAY_UP + slide;
     int strip = tray + FIELD_X + field_w + STRIP_GAP, end = tray + TRAY_WIDTH - STRIP_END;
-    int line = rv_gfx_line_height(RV_FONT_TITLE), x, w;
-    char shown[KB_MAX + 1], buf[4];
+    int text_y = y + TRAY_INSET + ((TRAY_ROW - page_line_height(PAGE_KEY)) >> 1) + 1, x, w, cut = 0;
+    char shown[KB_MAX + 1], buf[8];
     const char *visible = shown;
     uint32_t key, count = kb_key_count(k);
 
     bar(tray, y, TRAY_WIDTH, PIC_TRAY_LEFT, PIC_TRAY_MIDDLE, PIC_TRAY_RIGHT, 8);
     y += TRAY_INSET;
 
-    /* The field. A long entry shows its end, where the caret is. */
+    /* The field. A long entry shows its end, where the cursor is. */
     bar(tray + FIELD_X, y, field_w, PIC_FIELD_LEFT, PIC_FIELD_MIDDLE, PIC_FIELD_RIGHT, 10);
     kb_display(k, shown, sizeof shown);
-    while (*visible && rv_gfx_measure(RV_FONT_TITLE, visible) > field_w - 10)
+    while (*visible && page_measure(PAGE_KEY, visible) > field_w - 10)
         visible++;
-    x = tray + FIELD_X + 3;
-    rv_gfx_text(x, y + ((TRAY_ROW - line) >> 1), RV_FONT_TITLE, black, visible);
-    x += *visible ? rv_gfx_measure(RV_FONT_TITLE, visible) : 0;
-    block(x, y + 5, KB_CARET, 16, rv_gfx_color(RV_COLOR_ACCENT_TEXT));
+    x = tray + FIELD_X + 4;
+    page_text(PAGE_KEY, x, text_y, black, visible);
+    x += *visible ? page_measure(PAGE_KEY, visible) : 0;
+    if (!k->dark)
+        block(x, y + 4, 1, 17, rv_gfx_stock_text(0xff424142u));
 
-    /* The strip stands still while the lens walks over it, and moves only when the
-     * chosen key would leave it: the way the Search page does it. */
+    /* The strip stands still while the lens walks over it, and moves by pixels when
+     * the chosen key would leave it: the way the Search page does it. */
     bar(strip, y, end - strip, PIC_STRIP_LEFT, PIC_STRIP_LEFT + 1, PIC_STRIP_LEFT + 2, 6);
-    if (k->first > k->key || k->first >= count)
-        k->first = k->key;
-    for (w = 0, key = k->first; key <= k->key; key++)
-        w += key_width(k, key);
-    while (w > end - strip - 2 && k->first < k->key)
-        w -= key_width(k, k->first++);
+    field_at = (struct rv_rect){(int16_t)(tray + FIELD_X), (int16_t)y, (int16_t)field_w, TRAY_ROW};
+    strip_at = (struct rv_rect){(int16_t)strip, (int16_t)y, (int16_t)(end - strip), TRAY_ROW};
+    for (x = 0, key = 0; key < k->key; key++)
+        x += key_width(k, key);
+    w = key_width(k, k->key) + 2 * KEY_PAD;
+    if (x < k->scroll)
+        k->scroll = (int16_t)x;
+    if (x + w > k->scroll + end - strip)
+        k->scroll = (int16_t)(x + w - (end - strip));
 
-    for (x = strip + 1, key = k->first; key < count; key++, x += w) {
+    /* The letters at both ends are cut by the strip's edges. Drawing can only be cut by
+     * the part of the canvas that is being redrawn, so they come when that is the strip. */
+    int alone = rv_gfx_clip()->width <= strip_at.width + 2;
+    for (x = strip - k->scroll, key = 0; key < count && x < end; key++, x += w) {
         w = key_width(k, key);
-        if (x + w > end)
-            break;
-        if (!w)
+        if (x + w + KEY_PAD <= strip)
             continue;
+        if (!alone && (x + KEY_PAD < strip || x + KEY_PAD + w > end)) {
+            cut = 1;
+            continue;
+        }
         if (key == k->key)
-            bar(x, y, w, PIC_LENS_LEFT, PIC_LENS_LEFT + 1, PIC_LENS_LEFT + 2, 6);
-        if (key >= kb_char_count(k) + KB_SPACE)
-            draw_sign((int)(key - kb_char_count(k)), x, y, white);
+            bar(x, y, w + 2 * KEY_PAD, PIC_LENS_LEFT, PIC_LENS_LEFT + 1, PIC_LENS_LEFT + 2, 6);
+        if (k->kind != KB_FIND && key >= kb_char_count(k) + KB_DELETE)
+            draw_sign((int)(key - kb_char_count(k)), x + KEY_PAD, y, white);
         else
-            rv_gfx_text(x + KEY_PAD, y + ((TRAY_ROW - line) >> 1), RV_FONT_TITLE, white,
-                        strip_label(k, key, buf));
+            page_text(PAGE_KEY, x + 2 * KEY_PAD, text_y, white, strip_label(k, key, buf));
     }
+    if (cut && k->blink && !k->strip)
+        k->strip = rv_timer_start(k->owner, 1, 0, strip_again, k);
 }
 
-int kb_input(struct kb *k, const struct rv_input *input)
+void kb_draw(struct kb *k, int width, int height)
 {
-    switch (input->kind) {
-    case RV_INPUT_WHEEL:
-        return kb_wheel(k, input->delta);
-    case RV_INPUT_PRESS:
-        switch (input->button) {
-        case RV_BUTTON_CENTER: return kb_press(k);
-        case RV_BUTTON_PREVIOUS: return kb_delete(k);
-        case RV_BUTTON_NEXT: return kb_type(k, ' ');
-        case RV_BUTTON_PLAY: return KB_DONE;
-        default: return KB_IGNORED; /* Menu: the system closes the screen */
-        }
-    case RV_INPUT_LONG_PRESS:
-        if (input->button == RV_BUTTON_PREVIOUS)
-            return kb_clear(k);
-        return input->button == RV_BUTTON_MENU ? KB_IGNORED : KB_UNCHANGED;
-    case RV_INPUT_RELEASE:
-        return input->button == RV_BUTTON_MENU ? KB_IGNORED : KB_UNCHANGED;
-    default:
-        return KB_IGNORED;
+    enum keyboard_kind kind = kind_of(k);
+    uint32_t next_set;
+    const char *next_name;
+    const rv_color dim = rv_gfx_color(RV_COLOR_DIM);
+    int lh = rv_gfx_line_height(RV_FONT_TEXT), y, y2;
+    char set_hint[48];
+
+    if (kind == KEYBOARD_SEARCH)
+        next_set = set_of(k) == 0 ? 1 : 0;
+    else
+        next_set = (set_of(k) + 1) % KB_PAGE_COUNT;
+    next_name = set_name(kind, next_set);
+    if (lh <= 0)
+        lh = 14;
+    y = 74 + (18 - lh) / 2;
+    if (y < 74)
+        y = 74;
+    y2 = 94 + (18 - lh) / 2;
+    if (y2 < 94)
+        y2 = 94;
+    set_hint[0] = 0;
+    {
+        static const char prefix[] = "{PLAY}: ";
+        uint32_t p = 0, q = 0;
+        while (prefix[p])
+            set_hint[p] = prefix[p], p++;
+        while (next_name[q] && p + 1 < sizeof set_hint)
+            set_hint[p++] = next_name[q++];
+        set_hint[p] = 0;
     }
+    /* The same hints and words as Iridium's entry screen and the RepriseOS
+     * Better Keyboard extension: space, delete, Done, and Play changes set. */
+    rich_draw(60, y, RV_FONT_TEXT, dim, set_hint);
+    if (kind == KEYBOARD_SEARCH) {
+        rich_draw(60, y2, RV_FONT_TEXT, dim, "{PREV}: delete");
+        rich_draw(172, y2, RV_FONT_TEXT, dim, "{NEXT}: space");
+    } else {
+        rich_draw(172, y, RV_FONT_TEXT, dim, "{NEXT}: Done");
+        rich_draw(60, y2, RV_FONT_TEXT, dim, "{PREV}: delete");
+        rich_draw(172, y2, RV_FONT_TEXT, dim, "{OK}: type");
+    }
+    kb_draw_tray(k, width, height);
 }
 
 #endif

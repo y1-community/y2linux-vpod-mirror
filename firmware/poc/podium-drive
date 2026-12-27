@@ -200,8 +200,10 @@ le64_at() {
 }
 be16_at() { od -An -tu1 -j "$2" -N 2 "$1" 2>/dev/null | awk '{print $1 * 256 + $2}'; }
 be32_at() {
+    # %.0f: a 32-bit awk prints values above 2^31-1 in scientific notation,
+    # and the shell then cannot mask the HFS+ attribute word (0x80002100).
     od -An -tu1 -j "$2" -N 4 "$1" 2>/dev/null |
-        awk '{print $1*16777216 + $2*65536 + $3*256 + $4}'
+        awk 'NF {printf "%.0f\n", $1*16777216 + $2*65536 + $3*256 + $4}'
 }
 
 # Bytes covered by the HFS+ volume whose primary header is at $2 + 1024.
@@ -246,7 +248,8 @@ partition_base() {
     _pb_dev=$1
     [ -b "$_pb_dev" ] || [ -f "$_pb_dev" ] || return 1
     _pb_tmp=$(mktemp) || return 1
-    trap 'rm -f "$_pb_tmp"' EXIT HUP INT TERM
+    trap 'rm -f "$_pb_tmp"' EXIT
+    trap 'exit 1' HUP INT TERM
     dd if="$_pb_dev" of="$_pb_tmp" bs=512 count=1 2>/dev/null || { rm -f "$_pb_tmp"; return 1; }
     _pb_sig=$(od -An -tx1 -j 510 -N 2 "$_pb_tmp" 2>/dev/null | tr -d ' \n')
     _pb_hfs=
@@ -489,6 +492,57 @@ be32_put() {
         dd of="$1" bs=1 seek="$2" conv=notrunc 2>/dev/null
 }
 
+# Whether DIR is a mount point. /proc/mounts does not stat the inode.
+# mkfs.hfsplus stamps the volume root atime as 2040-02-06, which overflows
+# 32-bit time_t, so mountpoint(1) fails with EOVERFLOW (2026-12-23).
+is_mounted() {
+    awk -v d="$1" '$2 == d { found = 1 } END { exit !found }' /proc/mounts
+}
+
+# The patched HFS+ module writes a catalog this 32-bit kernel can keep intact.
+# Stock drivers report no iridium-1 version, the same gate as iridium-vpod.
+HFS_DRIVER=${IRIDIUM_HFS_DRIVER:-/sys/module/hfsplus/version}
+
+# Linux writes HFS+ only when the journal is off. A clean journaled volume
+# has bit 13 cleared and the journal info block zeroed in both headers, the
+# same contract as iridium-vpod. Locked, dirty or inconsistent volumes stay
+# unchanged so a write mount cannot paper over damage. Returns 0 when the
+# volume may be mounted rw.
+hfs_journal_off() {
+    _hj_dev=$1 _hj_base=$2 _hj_tmp=${TMPDIR:-/tmp}/hfs-j.$$
+    dd if="$_hj_dev" bs=512 skip=$((_hj_base / 512 + 2)) count=1 of="$_hj_tmp" 2>/dev/null
+    _hj_attr=$(be32_at "$_hj_tmp" 4)
+    _hj_bs=$(be32_at "$_hj_tmp" 40)
+    _hj_blocks=$(be32_at "$_hj_tmp" 44)
+    rm -f "$_hj_tmp"
+    [ -n "$_hj_attr" ] && [ -n "$_hj_bs" ] || return 1
+    [ $((_hj_attr & 0x8080)) = 0 ] || return 1
+    [ $((_hj_attr & 0x0800)) = 0 ] || return 1
+    [ $((_hj_attr & 0x0100)) != 0 ] || return 1
+    [ $((_hj_attr & 0x2000)) = 0 ] && return 0
+    _hj_attr=$((_hj_attr & 0xffffdfff))
+    be32_put "$_hj_dev" $((_hj_base + 1024 + 4)) "$_hj_attr" &&
+        be32_put "$_hj_dev" $((_hj_base + 1024 + 12)) 0 || return 1
+    _hj_size=$((_hj_bs * _hj_blocks))
+    if [ "$_hj_size" -gt 2048 ]; then
+        _hj_alt=$((_hj_base + _hj_size - 1024))
+        _hj_asig=$(dd if="$_hj_dev" bs=1 skip="$_hj_alt" count=2 2>/dev/null)
+        case "$_hj_asig" in
+        H+|HX)
+            dd if="$_hj_dev" bs=512 skip=$((_hj_alt / 512)) count=1 of="$_hj_tmp" 2>/dev/null
+            _hj_aattr=$(be32_at "$_hj_tmp" 4)
+            rm -f "$_hj_tmp"
+            [ -n "$_hj_aattr" ] || return 1
+            _hj_aattr=$((_hj_aattr & 0xffffdfff))
+            be32_put "$_hj_dev" $((_hj_alt + 4)) "$_hj_aattr" &&
+                be32_put "$_hj_dev" $((_hj_alt + 12)) 0 || return 1
+            ;;
+        esac
+    fi
+    sync
+    return 0
+}
+
 # Put the 32-byte, NUL-padded APM name/type field $3 at byte offset $2 of
 # the zeroed entry $1. APM reads these as C strings, so a stale suffix after
 # a shorter name would corrupt the type; every entry starts zeroed.
@@ -579,7 +633,8 @@ apm_prepare() {
     _ap_fw=${2:-$FIRMWARE}
     [ -b "$_ap_dev" ] || [ -f "$_ap_dev" ] || die "no drive at $_ap_dev"
     _ap_tmp=$(mktemp -d) || die "no temporary directory"
-    trap 'rm -rf "$_ap_tmp"' EXIT HUP INT TERM
+    trap 'rm -rf "$_ap_tmp"' EXIT
+    trap 'exit 1' HUP INT TERM
     dd if="$_ap_dev" of="$_ap_tmp/block0" bs=512 count=1 2>/dev/null ||
         die "cannot read the partition table"
     [ "$(dd if="$_ap_tmp/block0" bs=1 count=2 2>/dev/null)" = ER ] ||
@@ -848,7 +903,8 @@ classic_view() {
     _cv_fw_w=w
     [ "$_cv_fw" != "$CLASSIC_FIRMWARE_IMAGE" ] || _cv_fw_w=
     _cv_tmp=$(mktemp -d) || die "no temporary directory"
-    trap 'rm -rf "$_cv_tmp"' EXIT HUP INT TERM
+    trap 'rm -rf "$_cv_tmp"' EXIT
+    trap 'exit 1' HUP INT TERM
     dd if="$_cv_drv" of="$_cv_tmp/mbr" bs=512 count=1 2>/dev/null ||
         die "cannot read the partition table of $_cv_drv"
     [ "$(wc -c < "$_cv_tmp/mbr")" -eq 512 ] || die "short read of $_cv_drv partition table"
@@ -955,7 +1011,8 @@ rockbox_view() {
     _rv_drv=$(drive_path) || die "no drive"
     [ -f "$_rv_drv" ] || [ -b "$_rv_drv" ] || die "no drive at $_rv_drv"
     _rv_tmp=$(mktemp -d) || die "no temporary directory"
-    trap 'rm -rf "$_rv_tmp"' EXIT HUP INT TERM
+    trap 'rm -rf "$_rv_tmp"' EXIT
+    trap 'exit 1' HUP INT TERM
     dd if="$_rv_drv" of="$_rv_tmp/mbr" bs=512 count=1 2>/dev/null ||
         die "cannot read the partition table of $_rv_drv"
     [ "$(wc -c < "$_rv_tmp/mbr")" -eq 512 ] &&
@@ -1012,7 +1069,7 @@ rockbox_view() {
 case "${1:-}" in
 create)
     "$0" path > /dev/null && die "the vPod has a drive already: $("$0" path)"
-    mountpoint -q "$CARD" || die "no microSD card at $CARD"
+    is_mounted "$CARD" || die "no microSD card at $CARD"
     # A card laid out by make-vpod-drive.py already has the drive's place: its
     # second partition. Formatting that in place is what makes the card's
     # layout real, and it costs nothing from the card's free space, unlike a
@@ -1174,13 +1231,13 @@ mount)
     _m_base=$(volume_base "$_m_drive") || die "no volume in $_m_drive"
     _m_fs=$(volume_type "$_m_drive" "$_m_base") || die "unknown file system in $_m_drive"
     _m_mode=${3:-rw}
-    # The kernel refuses writes to journaled HFS+ and mounts the volume
-    # read-only after a warning. Make that state explicit instead of asking
-    # for a write that cannot happen; the guest or the Mac is the writer on a
-    # Mac-formatted iPod.
+    # Journaled HFS+ mounts read-only. A Linux rw request turns a clean
+    # journal off and needs the write-safe driver; if that cannot be done,
+    # fail rather than mount read-only and look like a write.
     if [ "$_m_fs" = hfsplus ] && [ "$_m_mode" = rw ]; then
-        echo "podium-drive: HFS+ is mounted read-only from Linux" >&2
-        _m_mode=ro
+        _m_drv=$(cat "$HFS_DRIVER" 2>/dev/null || :)
+        [ "$_m_drv" = iridium-1 ] || die "this build of Iridium can only read Mac-format drives"
+        hfs_journal_off "$_m_drive" "$_m_base" || die "HFS+ cannot be written from Linux"
     fi
     _m_opts="$_m_mode,noatime"
     # vfat maps every file to one owner; hfsplus keeps the Mac's ownership
@@ -1189,6 +1246,14 @@ mount)
     if [ "$_m_fs" = hfsplus ]; then
         _m_size=$(hfs_volume_bytes "$_m_drive" "$_m_base") || die "could not read the HFS+ volume size"
         mount -t hfsplus -o "$_m_opts,loop,offset=$_m_base,sizelimit=$_m_size" "$_m_drive" "$2" || die "mount failed"
+        if [ "$_m_mode" = rw ]; then
+            awk -v d="$2" '$2 == d { o = "," $4 "," } END { exit o !~ /,rw,/ }' /proc/mounts || {
+                umount "$2" 2>/dev/null || :
+                die "HFS+ is mounted read-only from Linux"
+            }
+            # Refresh the root stamp so 32-bit stat, ls and [ -w ] work.
+            touch "$2" 2>/dev/null || :
+        fi
         exit 0
     fi
     if [ "$_m_base" = 0 ] && [ -b "$_m_drive" ]; then
@@ -1209,7 +1274,11 @@ fs)
 umount)
     [ -n "${2:-}" ] || die "usage: podium-drive umount DIR"
     loop=$(awk -v d="$2" '$2 == d {print $1}' /proc/mounts)
-    umount "$2" && [ -n "$loop" ] && losetup -d "$loop"
+    if is_mounted "$2"; then
+        umount "$2" || umount -l "$2" || die "umount failed"
+    fi
+    # mount -o loop already releases the nested device on umount.
+    [ -n "$loop" ] && losetup -d "$loop" 2>/dev/null || :
     ;;
 path)
     drive_path || die "no drive"

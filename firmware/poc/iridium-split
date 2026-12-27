@@ -63,6 +63,7 @@ FATLABEL=${IRIDIUM_FATLABEL:-/usr/bin/iridium-fatlabel}
 STATE=${IRIDIUM_SPLIT_STATE:-/data/podium/split}
 ONBOARDING=${IRIDIUM_ONBOARDING_FILE:-/data/podium/onboarding}
 KMOD=${IRIDIUM_KMOD:-/data/podium/kmod}
+HFS_DRIVER=${IRIDIUM_HFS_DRIVER:-/sys/module/hfsplus/version}
 MKFS=${IRIDIUM_MKFS_FAT:-/usr/bin/mkfs.fat}
 MKFS_HFS=${IRIDIUM_MKFS_HFS:-/usr/sbin/mkfs.hfsplus}
 MKEXFAT=${IRIDIUM_MKFS_EXFAT:-/usr/sbin/mkfs.exfat}
@@ -78,7 +79,10 @@ HEAD=32768              # the iPod disk's FAT32 volume starts 16 MB in
 # 512-byte FAT filesystem is rejected by macOS (alignment error). The vPod
 # volume therefore uses 4096-byte FAT sectors; Y2Linux stays 512.
 VPOD_FAT_BYTES=4096
-MIN_SIDE=${IRIDIUM_SPLIT_MIN_SIDE:-1048576}  # 512 MB default (sectors)
+# The smallest card that is set up is one sold as 8 GB; the smallest of those hold about
+# 7000 MiB. podium-conduit's MIN_CARD_MB is the same number.
+MIN_CARD_MB=${IRIDIUM_SPLIT_MIN_CARD_MB:-7000}
+MIN_SIDE=${IRIDIUM_SPLIT_MIN_SIDE:-1048576}  # the vPod side's minimum, 512 MB (sectors)
 
 die() { echo "iridium-split: $*" >&2; exit 1; }
 say() { echo "$*"; { echo "iridium-split: $*" > /dev/kmsg; } 2>/dev/null; return 0; }
@@ -107,6 +111,21 @@ ensure_loop() {
         [ -e /dev/loop-control ] && return 0
     done
     [ -e /dev/loop-control ]
+}
+
+# The HFS+ modules load in S90conduit, after S02iridium-split runs this
+# stage. A Mac setup mounts the freshly formatted HFS+ volume here, so the
+# fixed driver must be loaded before the card is touched: without it the
+# mount fails after the format and leaves a bare volume. nls_utf8 must come
+# first: hfsplus resolves the UTF-8 name table while it loads.
+hfs_driver_loaded() {
+    [ "$(cat "$HFS_DRIVER" 2>/dev/null)" = iridium-1 ]
+}
+ensure_hfs() {
+    hfs_driver_loaded && return 0
+    [ -f "$KMOD/nls_utf8.ko" ] && insmod "$KMOD/nls_utf8.ko" 2>/dev/null || :
+    [ -f "$KMOD/hfsplus.ko" ] && insmod "$KMOD/hfsplus.ko" 2>/dev/null || :
+    hfs_driver_loaded
 }
 
 # The player name chosen on the onboarding page, saved before the restart by
@@ -169,8 +188,24 @@ used_mb() {
     echo $(( used * kb / 1024 ))
 }
 
-# The boundary for a vPod share of PERCENT (aligned, both sides at least
-# MIN_SIDE).
+# What the Linux side keeps at least, in sectors, for the programs and services that it
+# installs: 2 GB on cards up to 32 GB, 4 GB above that, 8 GB on cards sold as 128 GB or
+# more, and never more than half of a card. A card that is split already and gave it less keeps that as its limit.
+# The page that asks for the size (podium-conduit, system_min_mb) has the same numbers.
+linux_min() {
+    [ -z "${IRIDIUM_SPLIT_MIN_SIDE:-}" ] || { echo "$MIN_SIDE"; return; }
+    mb=$(((END - L_START) / 2048))
+    m=2048
+    [ "$mb" -le 32768 ] || m=4096
+    [ "$mb" -le 100000 ] || m=8192
+    [ $((m * 2)) -le "$mb" ] || m=$((mb / 2))
+    m=$((m * 2048))
+    [ -z "${L_SIZE:-}" ] || [ "$L_SIZE" -ge "$m" ] || m=$L_SIZE
+    echo "$m"
+}
+
+# The boundary for a vPod share of PERCENT, aligned: the Linux side keeps linux_min, the
+# vPod side MIN_SIDE.
 boundary() {
     pct=$1
     case $pct in ''|*[!0-9]*) die "PERCENT must be a number";; esac
@@ -178,7 +213,8 @@ boundary() {
     # awk: sectors times percent can pass 2^31
     nb=$(awk -v e="$END" -v s="$L_START" -v p="$pct" -v a=$ALIGN \
         'BEGIN { n = e - (e - s) * p / 100; printf "%d", int(n / a) * a }')
-    [ $((nb - L_START)) -ge $MIN_SIDE ] || nb=$(( (L_START + MIN_SIDE + ALIGN - 1) / ALIGN * ALIGN ))
+    keep=$(linux_min)
+    [ $((nb - L_START)) -ge "$keep" ] || nb=$(( (L_START + keep + ALIGN - 1) / ALIGN * ALIGN ))
     [ $((END - nb)) -ge $MIN_SIDE ] || nb=$(( (END - MIN_SIDE) / ALIGN * ALIGN ))
     echo "$nb"
 }
@@ -362,11 +398,15 @@ stage)
     mac|windows|linux) ;;
     *) die "unknown computer format: $fmt (expected mac, windows or linux)" ;;
     esac
-    [ "$fmt" = mac ] && { [ -x "$MKFS_HFS" ] || die "mkfs.hfsplus is missing ($MKFS_HFS)"; }
+    [ "$fmt" = mac ] && {
+        [ -x "$MKFS_HFS" ] || die "mkfs.hfsplus is missing ($MKFS_HFS)"
+        ensure_hfs || die "the HFS+ driver could not be loaded; the card was not changed"
+    }
     not_mounted
     L_START=$ALIGN
     END=$(( ($(card_sectors) / ALIGN) * ALIGN ))
-    [ "$END" -gt $((L_START + MIN_SIDE * 2)) ] || die "card is too small to split"
+    [ $((END / 2048)) -ge "$MIN_CARD_MB" ] && [ "$END" -gt $((L_START + MIN_SIDE * 2)) ] ||
+        die "this card is too small: use a microSD card with 8 GB or more"
     nb=$(boundary "$pct") || exit 1
     l_sz=$((nb - L_START))
     v_sz=$((END - nb))
@@ -520,6 +560,17 @@ stage)
             for rb in /data/podium/disk/.rockbox*; do
                 [ -d "$rb" ] && cp -a "$rb" "$_mnt/" || :
             done
+            # The runner maps a fork by swapping it with /.rockbox.
+            if [ ! -d "$_mnt/.rockbox" ]; then
+                for rb in "$_mnt"/.rockbox-*; do
+                    [ -d "$rb" ] && mkdir "$_mnt/.rockbox" && break
+                done
+            fi
+            # Every staged profile gets our add-ons: native where the plugin
+            # ABI matches, generated hypercall plugins for other forks.
+            if [ -x /usr/bin/iridium-rockbox-addons ]; then
+                /usr/bin/iridium-rockbox-addons --all "$_mnt" >/dev/null 2>&1 || :
+            fi
             sync
             # A volume left mounted makes the next setup fail to mount it; the
             # card is set up, but the caller must reboot before using it.

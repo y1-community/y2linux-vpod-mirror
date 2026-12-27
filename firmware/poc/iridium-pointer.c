@@ -22,10 +22,14 @@
  * output chosen in Music plays on: "speaker" or "headphones" in
  * /data/podium/audio-route), at a level suited to each.
  *
- * Type here shows the wheel keyboard of the Iridium menu by the pointer: the
- * wheel picks a character, Center types it into the focused window, Left is
- * Backspace, Right a space, Play switches the set (abc, ABC, 123, symbols,
- * keys: Enter, Tab, Esc and the arrows), Menu closes the keyboard.
+ * Type here raises the keyboard dock over the bottom of the screen. It is
+ * drawn natively at the screen's own 480x360, in the OSOS Search tray style
+ * of the Iridium menu: a glossy black bar, a white field with the text so
+ * far, a dark strip of keys and a blue lens on the chosen key. The wheel
+ * moves the lens, Center types the key into the focused window, Left is
+ * Backspace, Right a space and Play switches the set (abc, ABC, 123,
+ * and a keys set: Enter, Tab, Esc, Del, Left, Right, Up, Down). Menu closes
+ * the keyboard. The dock slides up from the bottom edge when it opens.
  *
  * The menu and the keyboard are drawn by this program as small X windows that
  * float above the others (override-redirect), in the Iridium menu's style,
@@ -48,6 +52,7 @@
 #include <fcntl.h>
 #include <linux/input.h>
 #include <linux/uinput.h>
+#include <math.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdint.h>
@@ -59,9 +64,12 @@
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
+#include "iridium-charset.h"
 #include "iridium-click.h"
 #include "iridium-volume.h"
 #include "podium-ui-font.h"
+#include "podium-button-glyphs.h"
+#include "iridium-power.h"
 
 #define MAX_INPUTS      16
 #define LEAVE_MS        2000    /* Menu + Play held: leave the desktop */
@@ -516,6 +524,26 @@ static void text(const struct ui_font *f, int x, int y, const char *s, uint32_t 
     }
 }
 
+/* Width and draw for one solar button glyph in UI_SMALL hints, baseline-aligned. */
+static int btn_w(int which, int h)
+{
+    const struct ui_btn_glyph *g = &UI_BTN[which];
+    return (g->w * h + g->h / 2) / g->h;
+}
+
+static void btn_draw(int which, int x, int baseline, int h, uint32_t ink)
+{
+    const struct ui_btn_glyph *g = &UI_BTN[which];
+    int w = btn_w(which, h), top = baseline - 11;
+    for (int dy = 0; dy < h; dy++)
+        for (int dx = 0; dx < w; dx++) {
+            unsigned a = g->data[(dy * g->h / h) * g->w + dx * g->w / w];
+            int px = x + dx, py = top + dy;
+            if (a && px >= 0 && py >= 0 && px < g_w && py < g_h)
+                g_px[py * g_w + px] = mix(g_px[py * g_w + px], ink, a);
+        }
+}
+
 /* Show the picture at a place near the pointer (below-right when there is
  * room, else above or to the left), on screen. */
 static void show_near_pointer(void)
@@ -562,6 +590,37 @@ static void draw_vol_hud(int pct)
     show_top_centre();
 }
 
+/* A compact padlock drawn at (x, y), 28 x 34 pixels. */
+static void draw_lock_icon(int x, int y, uint32_t ink)
+{
+    for (int yy = 0; yy <= 13; yy++) {
+        for (int xx = 6; xx <= 30; xx++) {
+            int dx = xx - 18, dy = yy - 13;
+            int d2 = dx * dx + dy * dy;
+            if (d2 <= 121 && d2 >= 64)
+                fill(x + xx, y + yy, 1, 1, ink);
+        }
+    }
+    fill(x + 6, y + 8, 3, 10, ink);
+    fill(x + 27, y + 8, 3, 10, ink);
+    fill(x + 4, y + 15, 28, 20, ink);
+    fill(x + 15, y + 21, 5, 8, C_GROUND);
+}
+
+/* Persistent top-centre banner while the desktop is locked. */
+static void draw_lock_hud(void)
+{
+    if (x_connect() < 0) return;
+    g_w = 300; g_h = 64;
+    fill(0, 0, g_w, g_h, C_RULE);
+    fill(1, 1, g_w - 2, g_h - 2, C_GROUND);
+    vgrad(1, 1, 5, g_h - 2, C_SEL_TOP, C_SEL_BOT);
+    draw_lock_icon(14, 14, C_INK);
+    text(&UI_SMALL, 52, 28, "Input locked", C_INK);
+    text(&UI_SMALL, 52, 48, "Press Power to unlock", C_SOFT);
+    show_top_centre();
+}
+
 /* Draw a two-line top-center voice/assistant notification HUD banner. */
 static void draw_text_hud(const char *title, const char *sub)
 {
@@ -594,85 +653,241 @@ static void draw_menu(int sel)
     show_near_pointer();
 }
 
-/* The keyboard's sets; the last one is keys rather than characters. */
-static const char *const SETS[] = {
-    "abcdefghijklmnopqrstuvwxyz", "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "0123456789",
-    "!@#$%^&*()-_=+.,:;?/'\"[]{}<>|\\`~",
-};
+/* OSK_RENDER_BEGIN: the keyboard dock, native 480x360. Only the pixel
+ * buffer and the text helpers are used, so this part can be built and
+ * rendered on a host to check its look. */
+
+#define OSK_W        480
+#define OSK_H        156    /* the dock, bottom-anchored */
+#define OSK_TRAY_X   24
+#define OSK_TRAY_Y   52
+#define OSK_TRAY_W   432
+#define OSK_TRAY_H   84
+#define OSK_FIELD_X  38     /* OSK_TRAY_X + 14 */
+#define OSK_FIELD_Y  74     /* OSK_TRAY_Y + 22 */
+#define OSK_FIELD_W  120
+#define OSK_ROW_H    39     /* 1.5x the OSOS 26 px field and strip */
+#define OSK_STRIP_X  170    /* OSK_FIELD_X + OSK_FIELD_W + 12 */
+#define OSK_STRIP_W  272
+#define OSK_KEY_H    33
+#define OSK_KEY_W    24
+
+/* The keys set, after the three character sets of Better Keyboard. */
 static const struct { const char *label; int key; } KEYS[] = {
     { "Enter", KEY_ENTER }, { "Tab", KEY_TAB }, { "Esc", KEY_ESC }, { "Del", KEY_BACKSPACE },
     { "Left", KEY_LEFT }, { "Right", KEY_RIGHT }, { "Up", KEY_UP }, { "Down", KEY_DOWN },
 };
-#define N_SETS 5
 #define N_KEYS (int)(sizeof KEYS / sizeof KEYS[0])
+#define N_SETS (IR_CHARSET_COUNT + 1)
+static const char *const SET_NAME[N_SETS] = { "abc", "ABC", "123", "keys" };
 
-/* How many choices set s has: in the character sets, Enter comes first (one
- * turn back from the first character, as the strip wraps), then the
- * characters; the keys set is its own list. */
-static int set_size(int s) { return s == 4 ? N_KEYS : (int)strlen(SETS[s]) + 1; }
-
-/* Label of choice i of set s (into buf). */
-static const char *choice(int s, int i, char *buf)
+/* How many choices set has: characters, space, delete and the Enter glyph
+ * (iridium-charset.h), or the keys of the extra keys set. */
+static int osk_set_size(int set)
 {
-    if (s == 4) return KEYS[i].label;
-    if (i == 0) return "Enter";
-    buf[0] = SETS[s][i - 1]; buf[1] = 0;
-    return buf;
+    return set == IR_CHARSET_COUNT ? N_KEYS : ir_charset_choices(set);
 }
 
-/* Draw the keyboard: what was typed since it opened, the sets as tabs (the
- * current one marked), the strip with the chosen character large, and the
- * hints; show it by the pointer. */
-static void draw_osk(int set, int pos, const char *typed)
+/* Width of one key: a letter is square; a word key fits its label. */
+static int osk_key_w(int set, int idx)
 {
-    char buf[2];
-    int n = set_size(set);
-    g_w = 440; g_h = 178;
-    fill(0, 0, g_w, g_h, C_RULE);
-    fill(1, 1, g_w - 2, g_h - 2, C_GROUND);
-    /* the typed text, its end in view */
-    const char *shown = typed;
-    while (*shown && text_w(&UI_SMALL, shown) > g_w - 40) shown++;
-    fill(12, 10, g_w - 24, 30, C_RULE);
-    fill(13, 11, g_w - 26, 28, 0xFFFFFFu);
-    text(&UI_SMALL, 20, 31, shown, C_INK);
-    fill(21 + text_w(&UI_SMALL, shown), 15, 2, 20, C_SEL_BOT);
-    /* the sets, as tabs: Play moves to the next one */
-    static const char *const TAB[] = { "abc", "ABC", "123", "#+=", "Enter, Tab, arrows" };
-    int tx = 12;
-    for (int i = 0; i < N_SETS; i++) {
-        int tw = text_w(&UI_SMALL, TAB[i]) + 16;
-        if (i == set) vgrad(tx, 46, tw, 24, C_SEL_TOP, C_SEL_BOT);
-        else fill(tx, 46, tw, 24, 0xE6E8EBu);
-        text(&UI_SMALL, tx + 8, 64, TAB[i], i == set ? C_ON_SEL : C_INK);
-        tx += tw + 6;
+    if (set == IR_CHARSET_COUNT) {
+        int w = text_w(&UI_SMALL, KEYS[idx].label) + 16;
+        return w < OSK_KEY_W ? OSK_KEY_W : w;
     }
-    /* the strip: a word (Enter, Tab...) takes a wider cell */
-    int sy = 78, mid = g_w / 2;
-    const char *cur = choice(set, pos, buf);
-    int cw = strlen(cur) > 1 ? text_w(&UI_SMALL, cur) + 24 : 40;
-    vgrad(mid - cw / 2, sy, cw, 46, C_SEL_TOP, C_SEL_BOT);
-    for (int side = -1; side <= 1; side += 2) {
-        int x = side < 0 ? mid - cw / 2 : mid + cw / 2;
-        for (int d = 1; d <= 8; d++) {
-            char b2[2];
-            const char *l = choice(set, ((pos + side * d) % n + n) % n, b2);
-            int word = strlen(l) > 1;
-            const struct ui_font *f = word ? &UI_SMALL : &UI_ROW;
-            int w = word ? text_w(f, l) + 16 : 36;
-            if (side < 0) x -= w;
-            if (x < 4 || x + w > g_w - 4) break;
-            text(f, x + (w - text_w(f, l)) / 2, sy + 31, l, d == 1 ? C_INK : C_SOFT);
-            if (side > 0) x += w;
+    if (idx < (int)strlen(IR_CHARSET_SETS[set])) return OSK_KEY_W;
+    if (idx == ir_charset_space_index(set)) return text_w(&UI_SMALL, "space") + 16;
+    if (idx == ir_charset_delete_index(set)) return text_w(&UI_SMALL, "delete") + 16;
+    return OSK_KEY_W;
+}
+
+/* Blend one pixel of the dock with coverage a (0-255). */
+static void osk_blend(int x, int y, uint32_t c, unsigned a)
+{
+    if (x < 0 || y < 0 || x >= g_w || y >= g_h || !a) return;
+    g_px[y * g_w + x] = a >= 255 ? c : mix(g_px[y * g_w + x], c, a);
+}
+
+/* A rounded rectangle with a vertical gradient and soft corners; a is the
+ * shape's opacity (255 for solid). */
+static void osk_rrect(int x, int y, int w, int h, int r, uint32_t top, uint32_t bot, unsigned a)
+{
+    for (int j = 0; j < h; j++) {
+        uint32_t c = mix(top, bot, h > 1 ? (unsigned)(j * 255 / (h - 1)) : 0);
+        for (int i = 0; i < w; i++) {
+            double dx = 0, dy = 0;
+            unsigned cov = 255;
+            if (i < r) dx = r - i - 0.5; else if (i >= w - r) dx = i - (w - r) + 0.5;
+            if (j < r) dy = r - j - 0.5; else if (j >= h - r) dy = j - (h - r) + 0.5;
+            if (dx > 0 && dy > 0) {
+                double d = dx * dx + dy * dy, edge;
+                if (d > (double)(r + 0.5) * (r + 0.5)) continue;
+                edge = (double)r - sqrt(d) + 0.5;
+                if (edge < 1) cov = edge <= 0 ? 0 : (unsigned)(edge * 255);
+            }
+            if (cov) osk_blend(x + i, y + j, c, a * cov / 255);
         }
     }
+}
+
+/* The Delete key's arrow: 10 x 10, drawn 15 x 11 and centred in its key. */
+static int osk_delete_pixel(int sx, int sy)
+{
+    if (sx < 4) return sy >= 4 - sx && sy <= 4 + sx;
+    if (sy == 4) return sx <= 9;
+    return sx == 9 && sy >= 1 && sy <= 6;
+}
+
+static void osk_draw_delete(int cx, int top, uint32_t ink)
+{
+    for (int dy = 0; dy < 11; dy++)
+        for (int dx = 0; dx < 15; dx++)
+            if (osk_delete_pixel(dx * 10 / 15, dy * 10 / 11))
+                osk_blend(cx - 8 + dx, top + 11 + dy, ink, 255);
+}
+
+/* The Return arrow of iridium-charset.h, 16 x 16 scaled to 24 x 24. */
+static void osk_draw_enter(int x, int y, uint32_t ink)
+{
+    for (int dy = 0; dy < 24; dy++)
+        for (int dx = 0; dx < 24; dx++) {
+            unsigned a = IR_ENTER_GLYPH[(dy * 2 / 3) * IR_ENTER_GLYPH_W + dx * 2 / 3];
+            if (a) osk_blend(x + dx, y + dy, ink, a);
+        }
+}
+
+/* Draw the dock: two hint lines, then the OSOS Search tray: a glossy black
+ * bar, the white field with the text so far, the dark strip of keys and the
+ * blue lens over the chosen key. `first` is the strip's scroll position.
+ * The dock is drawn native to the 480x360 screen, not scaled from 240p. */
+static void osk_render(int set, int pos, const char *typed, int *first)
+{
+    const uint32_t white = 0xFFFFFFu, soft = 0x9CA3ADu;
+    int y = OSK_TRAY_Y, n = osk_set_size(set), x, w, i;
+    char hint[80];
+    const char *shown = typed;
+
+    g_w = OSK_W; g_h = OSK_H;
+    fill(0, 0, g_w, g_h, 0x14161Au);
+    fill(0, 0, g_w, 2, 0x363A42u);
+    fill(0, 2, g_w, 1, 0x0B0C0Eu);
+
     {
-        const struct ui_font *f = strlen(cur) > 1 ? &UI_SMALL : &UI_ROW;
-        text(f, mid - text_w(f, cur) / 2, sy + 31, cur, C_ON_SEL);
+        const int gh = 12;
+        const char *s;
+        x = 14;
+        btn_draw(UG_OK, x, 21, gh, soft); x += btn_w(UG_OK, gh) + 2;
+        s = ": type   "; text(&UI_SMALL, x, 21, s, soft); x += text_w(&UI_SMALL, s);
+        btn_draw(UG_PREV, x, 21, gh, soft); x += btn_w(UG_PREV, gh) + 2;
+        s = ": delete   "; text(&UI_SMALL, x, 21, s, soft); x += text_w(&UI_SMALL, s);
+        btn_draw(UG_NEXT, x, 21, gh, soft); x += btn_w(UG_NEXT, gh) + 2;
+        text(&UI_SMALL, x, 21, ": space", soft);
+
+        x = 14;
+        btn_draw(UG_PLAY, x, 39, gh, soft); x += btn_w(UG_PLAY, gh) + 2;
+        snprintf(hint, sizeof hint, ": next set (%s > %s)   ",
+                 SET_NAME[set], SET_NAME[(set + 1) % N_SETS]);
+        text(&UI_SMALL, x, 39, hint, soft); x += text_w(&UI_SMALL, hint);
+        btn_draw(UG_BACK, x, 39, gh, soft); x += btn_w(UG_BACK, gh) + 2;
+        text(&UI_SMALL, x, 39, ": close", soft);
     }
-    text(&UI_SMALL, 12, 148, "Center: type   Left: delete   Right: space", C_SOFT);
-    text(&UI_SMALL, 12, 170, "Play: next set   Menu: close", C_SOFT);
-    show_near_pointer();
+
+    /* the tray: drop shadow, glossy body, rim light */
+    osk_rrect(OSK_TRAY_X, y + 4, OSK_TRAY_W, OSK_TRAY_H, 13, 0x000000u, 0x000000u, 120);
+    osk_rrect(OSK_TRAY_X, y, OSK_TRAY_W, OSK_TRAY_H, 12, 0x3D4147u, 0x0D0E10u, 255);
+    osk_rrect(OSK_TRAY_X + 10, y + 1, OSK_TRAY_W - 20, 2, 1, 0xC6C8CAu, 0xA9ABAEu, 205);
+    osk_rrect(OSK_TRAY_X + 10, y + OSK_TRAY_H - 3, OSK_TRAY_W - 20, 1, 0, 0x4B4D50u, 0x4B4D50u, 200);
+
+    /* the field: white, soft inner shadow on the top edge, black text and
+     * the blue caret after it; a long entry keeps its end in view */
+    {
+        int fy = OSK_FIELD_Y;
+        osk_rrect(OSK_FIELD_X - 1, fy - 1, OSK_FIELD_W + 2, OSK_ROW_H + 2, 8, 0xA9ACB1u, 0x8F9298u, 255);
+        osk_rrect(OSK_FIELD_X, fy, OSK_FIELD_W, OSK_ROW_H, 7, 0xFFFFFFu, 0xF3F4F6u, 255);
+        osk_rrect(OSK_FIELD_X + 7, fy + 1, OSK_FIELD_W - 14, 2, 1, 0xC4C1C4u, 0xDAD8DAu, 190);
+        while (*shown && text_w(&UI_ROW, shown) > OSK_FIELD_W - 14) shown++;
+        text(&UI_ROW, OSK_FIELD_X + 7, fy + 27, shown, 0x101214u);
+        fill(OSK_FIELD_X + 8 + text_w(&UI_ROW, shown), fy + 8, 2, 23, 0x2A7FD6u);
+    }
+
+    /* the strip: dark gradient with thin light edges; the strip moves only
+     * when the chosen key would leave it, as the Search page does */
+    {
+        int sx = OSK_STRIP_X, sy = OSK_FIELD_Y, ky = sy + 3;
+        osk_rrect(sx - 1, sy - 1, OSK_STRIP_W + 2, OSK_ROW_H + 2, 8, 0x2B2E2Du, 0x151716u, 255);
+        osk_rrect(sx, sy, OSK_STRIP_W, OSK_ROW_H, 7, 0x313029u, 0x080C08u, 255);
+        osk_rrect(sx + 6, sy, OSK_STRIP_W - 12, 1, 0, white, white, 28);
+        osk_rrect(sx + 6, sy + OSK_ROW_H - 1, OSK_STRIP_W - 12, 1, 0, white, white, 28);
+
+        if (*first > pos || *first >= n || *first < 0) *first = pos;
+        for (;;) {
+            int sum = 0;
+            for (i = *first; i <= pos; i++) sum += osk_key_w(set, i);
+            if (sum <= OSK_STRIP_W - 4 || *first >= pos) break;
+            (*first)++;
+        }
+        for (x = sx + 2, i = *first; i < n; i++) {
+            w = osk_key_w(set, i);
+            if (x + w > sx + OSK_STRIP_W - 2) break;
+            if (i == pos) {                         /* the blue lens */
+                osk_rrect(x, ky, w, OSK_KEY_H, 6, 0x56B4DBu, 0x0A5AA8u, 255);
+                osk_rrect(x + 2, ky + 1, w - 4, 2, 1, 0xDDEEF8u, 0x9FD0EAu, 120);
+                osk_rrect(x + 2, ky + OSK_KEY_H - 3, w - 4, 1, 0, 0x063B6Eu, 0x063B6Eu, 160);
+            }
+            if (set == IR_CHARSET_COUNT) {
+                const char *l = KEYS[i].label;
+                text(&UI_SMALL, x + (w - text_w(&UI_SMALL, l)) / 2, ky + 22, l, white);
+            } else if (i < ir_charset_space_index(set)) {
+                char one[2] = { IR_CHARSET_SETS[set][i], 0 };
+                text(&UI_HEAD, x + (w - text_w(&UI_HEAD, one)) / 2, ky + 25, one, white);
+            } else if (i == ir_charset_space_index(set)) {
+                const char *l = "space";
+                text(&UI_SMALL, x + (w - text_w(&UI_SMALL, l)) / 2, ky + 22, l, white);
+            } else if (i == ir_charset_delete_index(set)) {
+                osk_draw_delete(x + w / 2, ky, white);
+            } else {
+                osk_draw_enter(x + (w - 24) / 2, ky + 4, white);
+            }
+            x += w;
+        }
+    }
+}
+/* OSK_RENDER_END */
+
+/* Show the dock at the bottom of the screen. */
+static void show_dock(void)
+{
+    int y = (X.height ? X.height : 360) - g_h;
+    if (!X.shown || X.wx != 0 || X.wy != y || X.ww != g_w || X.wh != g_h)
+        x_place(0, y, g_w, g_h);
+    x_image(g_px, g_w, g_h);
+}
+
+/* Draw the keyboard dock as it is now. */
+static void draw_osk(int set, int pos, const char *typed, int *first)
+{
+    if (x_connect() < 0) return;
+    osk_render(set, pos, typed, first);
+    show_dock();
+}
+
+/* Open the keyboard: draw it and slide the dock up from the bottom edge in
+ * eight frames (240 ms), eased out, as the iPod's Search tray opens. */
+static void osk_open(int set, int pos, const char *typed, int *first)
+{
+    int y0;
+    if (x_connect() < 0) return;
+    osk_render(set, pos, typed, first);
+    y0 = (X.height ? X.height : 360) - g_h;
+    for (int i = 1; i <= 8 && X.fd >= 0; i++) {
+        int e = 64 - (8 - i) * (8 - i);            /* quad-out, times 64 */
+        int dy = (g_h * (64 - e) + 32) / 64;
+        x_place(0, y0 + dy, g_w, g_h);
+        x_image(g_px, g_w, g_h);
+        usleep(30000);
+    }
+    x_place(0, y0, g_w, g_h);
+    x_image(g_px, g_w, g_h);
 }
 
 /* ---- the input state machine ---- */
@@ -689,10 +904,11 @@ static struct {
     int dragging;                   /* the left button is down for a drag */
     int menu_shown;                 /* Center's hold opened the menu */
     int sel;                        /* menu row */
-    int set, pos;                   /* keyboard set and choice */
+    int set, pos, first;            /* keyboard set, choice, strip start */
     char typed[96];                 /* typed since the keyboard opened */
     long long leave_since;          /* Menu + Play down since */
     long long hud_until;            /* monotonic ms when transient HUD auto-hides */
+    int lock_shown;                 /* the Hold padlock window is up */
 } s;
 
 /* Move the pointer while D-pad keys are held: 80 px/s at first, rising to
@@ -725,22 +941,32 @@ static void move_tick(int mfd)
 /* Type choice pos of set set. */
 static void osk_type(int kfd)
 {
-    char buf[2];
-    if (s.set == 4) {
-        tap(kfd, KEYS[s.pos].key, 0);
-        if (KEYS[s.pos].key == KEY_BACKSPACE && s.typed[0]) s.typed[strlen(s.typed) - 1] = 0;
+    char c;
+    int shift, key;
+    size_t n;
+
+    if (s.set == IR_CHARSET_COUNT) {
+        key = KEYS[s.pos].key;
+        tap(kfd, key, 0);
+        if (key == KEY_BACKSPACE && s.typed[0]) s.typed[strlen(s.typed) - 1] = 0;
         return;
     }
-    if (s.pos == 0) {                           /* Enter, first in every set */
+    if (s.pos == ir_charset_enter_index(s.set)) {   /* the Return glyph */
         tap(kfd, KEY_ENTER, 0);
         return;
     }
-    const char *c = choice(s.set, s.pos, buf);
-    int shift, key = ascii_key((unsigned char)c[0], &shift);
+    if (s.pos == ir_charset_delete_index(s.set)) {
+        tap(kfd, KEY_BACKSPACE, 0);
+        if (s.typed[0]) s.typed[strlen(s.typed) - 1] = 0;
+        return;
+    }
+    c = ir_charset_pick(s.set, s.pos);
+    if (!c) return;
+    key = ascii_key((unsigned char)c, &shift);
     if (key < 0) return;
     tap(kfd, key, shift);
-    size_t n = strlen(s.typed);
-    if (n + 1 < sizeof s.typed) { s.typed[n] = c[0]; s.typed[n + 1] = 0; }
+    n = strlen(s.typed);
+    if (n + 1 < sizeof s.typed) { s.typed[n] = c; s.typed[n + 1] = 0; }
 }
 
 /* Send a control command ("toggle\n") to iridium-voice via VOICE_CMD_FIFO.
@@ -788,6 +1014,8 @@ static void inject_fifo_bytes(int kfd, const uint8_t *buf, ssize_t len)
 /* Parse a HUD control line ("HIDE" or "SHOW title|subtitle") from HUD_FIFO. */
 static void handle_hud_line(const char *line)
 {
+    if (ir_pwr_locked())
+        return;
     if (!strncmp(line, "HIDE", 4)) {
         if (s.mode == POINT && s.hud_until) { x_hide(); s.hud_until = 0; }
         return;
@@ -829,8 +1057,8 @@ static void key_popup(int mfd, int kfd, const struct input_event *ev)
                 emit(mfd, EV_KEY, BTN_RIGHT, 1); syn(mfd);
                 emit(mfd, EV_KEY, BTN_RIGHT, 0); syn(mfd);
             } else if (s.sel == 1) {            /* Type here */
-                s.mode = OSK; s.set = 0; s.pos = 1; s.typed[0] = 0;
-                draw_osk(s.set, s.pos, s.typed);
+                s.mode = OSK; s.set = 0; s.pos = 0; s.first = 0; s.typed[0] = 0;
+                osk_open(s.set, s.pos, s.typed, &s.first);
             } else if (s.sel == 2) {            /* Voice input (iridium-voice) */
                 trigger_voice_toggle();
             } else {
@@ -842,7 +1070,7 @@ static void key_popup(int mfd, int kfd, const struct input_event *ev)
         return;
     }
     /* the keyboard */
-    int n = set_size(s.set);
+    int n = osk_set_size(s.set);
     switch (ev->code) {
     case KEY_UP: s.pos = (s.pos + n - 1) % n; break;
     case KEY_DOWN: s.pos = (s.pos + 1) % n; break;
@@ -859,11 +1087,11 @@ static void key_popup(int mfd, int kfd, const struct input_event *ev)
         if (k + 1 < sizeof s.typed) { s.typed[k] = ' '; s.typed[k + 1] = 0; }
         break;
     }
-    case KEY_PLAYPAUSE: s.set = (s.set + 1) % N_SETS; s.pos = s.set == 4 ? 0 : 1; break;
+    case KEY_PLAYPAUSE: s.set = (s.set + 1) % N_SETS; s.pos = 0; s.first = 0; break;
     case KEY_BACK: x_hide(); s.mode = POINT; return;
     default: return;
     }
-    draw_osk(s.set, s.pos, s.typed);
+    draw_osk(s.set, s.pos, s.typed, &s.first);
 }
 
 /* A key event from the Y2 in pointer mode. */
@@ -934,6 +1162,7 @@ int main(int argc, char **argv)
     fclose(stdout);
 
     memset(&s, 0, sizeof s);
+    ir_pwr_host_enter();
     mkdir(RUN_DIR, 0755);
     chmod(RUN_DIR, 0755);
     mkfifo(TYPE_FIFO, 0660); chmod(TYPE_FIFO, 0660);
@@ -950,6 +1179,7 @@ int main(int argc, char **argv)
         int type_idx = nf++; p[type_idx].fd = type_fd; p[type_idx].events = POLLIN; p[type_idx].revents = 0;
         int hud_idx  = nf++; p[hud_idx].fd  = hud_fd;  p[hud_idx].events  = POLLIN; p[hud_idx].revents  = 0;
         if (poll(p, (nfds_t)nf, TICK_MS) < 0 && errno != EINTR) break;
+        ir_pwr_host_tick();
         if (jack >= 0 && (p[jack_idx].revents & POLLIN)) { /* a plug went in or out */
             struct input_event je[16];
             ssize_t got = read(jack, je, sizeof je);
@@ -981,7 +1211,49 @@ int main(int argc, char **argv)
             for (ssize_t k = 0; k + (ssize_t)sizeof *ev <= got; k += (ssize_t)sizeof *ev) {
                 const struct input_event *e = &ev[k / (ssize_t)sizeof *ev];
                 if (e->type != EV_KEY) continue;
-                if (e->value == 1 && e->code != KEY_POWER) click();   /* the wheel's click */
+                /* Hold swallows every key except the Power press that unlocks
+                 * it; any key on a dark locked screen wakes it. */
+                if (ir_pwr_locked()) {
+                    if (e->value == 1) {
+                        if (e->code == KEY_POWER) {
+                            ir_pwr_host_power_press();
+                            if (!ir_pwr_locked()) {
+                                s.lock_shown = 0;
+                                x_hide();
+                                s.hud_until = 0;
+                            }
+                        } else {
+                            ir_pwr_host_activity();
+                        }
+                    }
+                    continue;
+                }
+                if (e->code == KEY_POWER) {
+                    if (e->value == 1) {
+                        ir_pwr_host_power_press();
+                        if (ir_pwr_locked()) {
+                            if (s.dragging) {
+                                emit(mfd, EV_KEY, BTN_LEFT, 0);
+                                syn(mfd);
+                            }
+                            s.mode = POINT;
+                            s.up = s.down = s.left = s.right = 0;
+                            s.center_at = 0; s.dragging = 0; s.menu_shown = 0;
+                            s.leave_since = 0; s.hud_until = 0;
+                            x_hide();
+                            if (x_connect() == 0) {
+                                draw_lock_hud();
+                                s.lock_shown = 1;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                /* The press that lights a dark desktop does nothing else; a
+                 * release still goes through, so no direction stays held. */
+                if (ir_pwr_host_activity() && e->value != 0)
+                    continue;
+                if (e->value == 1) click();   /* the wheel's click */
                 /* Hardware volume buttons control device Master volume across all
                  * desktop modes and show a transient HUD when in pointer mode. */
                 if (e->code == KEY_VOLUMEUP || e->code == KEY_VOLUMEDOWN) {
@@ -997,6 +1269,19 @@ int main(int argc, char **argv)
                 if (s.mode == POINT) key_point(mfd, e);
                 else key_popup(mfd, kfd, e);
             }
+        }
+        if (ir_pwr_locked()) {
+            if (!s.lock_shown || !X.shown) {
+                if (x_connect() == 0) {
+                    draw_lock_hud();
+                    s.lock_shown = 1;
+                }
+            }
+            continue;
+        }
+        if (s.lock_shown) {
+            s.lock_shown = 0;
+            x_hide();
         }
         if (s.mode == POINT) {
             if (s.hud_until && now_ms() >= s.hud_until) { x_hide(); s.hud_until = 0; }

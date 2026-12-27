@@ -1,0 +1,270 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>vPod: iPod Classic emulator for the Innioasis Y2 | Iridium</title>
+<meta name="description" content="vPod is an iPod emulator: an iPod Classic emulator for the Innioasis Y2. It runs iPod firmware on Iridium, the Linux distribution forked from Y2Linux.">
+<link rel="canonical" href="https://ryan-specter.github.io/y2linux-vpod/">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Iridium and vPod">
+<meta property="og:title" content="vPod: iPod Classic emulator for the Innioasis Y2">
+<meta property="og:description" content="vPod is an iPod emulator: an iPod Classic emulator for the Innioasis Y2. It runs iPod firmware on Iridium, the Linux distribution forked from Y2Linux.">
+<meta property="og:url" content="https://ryan-specter.github.io/y2linux-vpod/">
+<meta property="og:image" content="https://ryan-specter.github.io/y2linux-vpod/assets/iridium-dark-home.png">
+<meta name="twitter:card" content="summary">
+<meta name="twitter:title" content="vPod: iPod Classic emulator for the Innioasis Y2">
+<meta name="twitter:description" content="vPod is an iPod emulator: an iPod Classic emulator for the Innioasis Y2. It runs iPod firmware on Iridium, the Linux distribution forked from Y2Linux.">
+<meta name="twitter:image" content="https://ryan-specter.github.io/y2linux-vpod/assets/iridium-dark-home.png">
+<meta name="theme-color" content="#b9e628">
+<link rel="preload" href="assets/fonts/source-sans-3-latin.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="shared/poster.css">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "WebSite",
+      "@id": "https://ryan-specter.github.io/y2linux-vpod/#website",
+      "url": "https://ryan-specter.github.io/y2linux-vpod/",
+      "name": "Iridium and vPod",
+      "description": "vPod is an iPod emulator: an iPod Classic emulator for the Innioasis Y2. It runs iPod firmware on Iridium, the Linux distribution forked from Y2Linux.",
+      "inLanguage": "en"
+    },
+    {
+      "@type": "SoftwareApplication",
+      "@id": "https://ryan-specter.github.io/y2linux-vpod/#vpod",
+      "name": "vPod",
+      "alternateName": ["iPod Classic emulator", "iPod emulator"],
+      "applicationCategory": "Emulator",
+      "operatingSystem": "Iridium (Linux distribution forked from Y2Linux)",
+      "description": "vPod is an iPod Classic emulator that runs Apple’s iPod classic firmware, RepriseOS, Rockbox, PodBox and RockPod on the Innioasis Y2. Guest ARM code runs natively while vPod emulates the iPod Classic hardware around it.",
+      "url": "https://ryan-specter.github.io/y2linux-vpod/vpod/",
+      "sameAs": "https://github.com/ryan-specter/y2linux-vpod",
+      "isAccessibleForFree": true
+    }
+  ]
+}
+</script>
+</head>
+<body data-poster="lime">
+<!-- bar --><a class="skip" href="#main">Skip to the story</a>
+<header class="bar"><a class="name" href="./">Iridium &amp; vPod</a>
+<nav aria-label="Pages"><details><summary>Menu</summary><ul><li><a href="iridium/">Iridium</a></li><li><a href="vpod/">vPod</a></li><li><a href="guide/">Getting started</a></li><li><a href="everyday/">Everyday tasks</a></li><li><a href="sync/">Your music</a></li><li><a href="developers/">For developers</a></li></ul></details></nav></header><!-- /bar -->
+<main id="main">
+
+<section class="poster hero">
+  <div class="in">
+    <div class="left">
+      <h1>It thinks it’s an&nbsp;iPod.</h1>
+      <p class="big"><strong>vPod is an iPod Classic emulator</strong> for the Innioasis Y2. The iPod’s own software woke up inside a brand-new player. It hasn’t noticed.</p>
+      <a class="go" href="#body">Hear the story</a>
+    </div>
+    <div class="right stage">
+      <svg class="cable from-player" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true"><path class="edge w" d="M50 0 V100"/><path class="body w" d="M50 0 V100"/><path class="lit w" d="M50 0 V100"/><path class="gloss w" d="M50 0 V100"/></svg>
+      <div class="player hint" data-player data-frames="assets/wheel/">
+        <img class="y2" src="assets/y2.webp" srcset="assets/y2-611.webp 611w, assets/y2.webp 1222w" sizes="(min-width: 56rem) 26.7rem, 84vw" width="1222" height="1979" fetchpriority="high" alt="The iPod Classic emulator vPod showing the iPod main menu on a silver Innioasis Y2">
+        <div class="screen"><img src="assets/wheel/main-0.png" width="320" height="240" alt="iPod Classic main menu, Music selected, running in vPod" fetchpriority="high"></div>
+        <div class="wheel" role="group" aria-label="Click wheel. Arrow keys turn it, the centre button opens, Menu goes back.">
+          <button class="m" data-k="m" type="button" aria-label="Menu, go back"></button>
+          <button class="b" data-k="b" type="button" aria-label="Up one line"></button>
+          <button class="f" data-k="f" type="button" aria-label="Down one line"></button>
+          <button class="p" data-k="p" type="button" aria-label="Play, open Now Playing"></button>
+          <button class="ok" data-k="ok" type="button" aria-label="Open"></button>
+          <span class="thumb" aria-hidden="true"></span>
+        </div>
+        <p class="quiet" aria-live="polite"></p>
+      </div>
+      <div class="player-end" aria-hidden="true"><svg viewBox="0 0 80 158" aria-hidden="true">
+      <defs>
+        <linearGradient id="pe-shell" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#9ca3ad"/><stop offset=".13" stop-color="#d6dbe1"/><stop offset=".34" stop-color="#ffffff"/><stop offset=".56" stop-color="#f2f4f7"/><stop offset=".8" stop-color="#c8ced6"/><stop offset="1" stop-color="#8d949f"/></linearGradient>
+        <linearGradient id="pe-metal" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#7a818c"/><stop offset=".2" stop-color="#c8ced6"/><stop offset=".43" stop-color="#f5f7f9"/><stop offset=".68" stop-color="#b9c0ca"/><stop offset=".88" stop-color="#8a919c"/><stop offset="1" stop-color="#6e7580"/></linearGradient>
+        <linearGradient id="pe-boot" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#8d949e"/><stop offset=".2" stop-color="#d2d6dc"/><stop offset=".45" stop-color="#ffffff"/><stop offset=".72" stop-color="#d9dde2"/><stop offset="1" stop-color="#969da7"/></linearGradient>
+      </defs>
+      <g transform="translate(0 158) scale(1 -1)">
+        <path d="M33.5 0h13v27c0 6 2.5 10.5 6.5 15H27c4-4.5 6.5-9 6.5-15z" fill="url(#pe-boot)" stroke="#8d949e" stroke-width=".8"/>
+        <rect x="32.8" y="9" width="14.4" height="2.4" rx="1.2" fill="#9ea5af" opacity=".75"/><rect x="31.8" y="17" width="16.4" height="2.4" rx="1.2" fill="#9ea5af" opacity=".75"/><rect x="30.2" y="25" width="19.6" height="2.4" rx="1.2" fill="#9ea5af" opacity=".75"/>
+        <rect x="25.5" y="116" width="29" height="37" rx="4.5" fill="url(#pe-metal)" stroke="#6e7580" stroke-width=".9"/>
+        <rect x="17.5" y="40" width="45" height="80" rx="6.5" fill="url(#pe-shell)" stroke="#8d949e" stroke-width=".9"/>
+        <rect x="22.6" y="47" width="4.4" height="62" rx="2.2" fill="#ffffff" opacity=".6"/>
+        <rect x="27.6" y="127.2" width="24.8" height="2.1" rx="1.05" fill="#ffffff" opacity=".55"/>
+        <rect x="29" y="145.5" width="22" height="1.8" rx=".9" fill="#565d67" opacity=".8"/>
+      </g>
+    </svg></div>
+      <button class="clicker" type="button" aria-pressed="false">Clicker</button>
+    </div>
+  </div>
+</section>
+
+<section class="poster" id="body" data-poster="orange">
+  <div class="in">
+    <svg class="cable" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true"><path class="edge w" d="M84.6 0 C84.6 17 54 5 54 30 V66 C54 94 15 80 15 100"/><path class="body w" d="M84.6 0 C84.6 17 54 5 54 30 V66 C54 94 15 80 15 100"/><path class="lit w" d="M84.6 0 C84.6 17 54 5 54 30 V66 C54 94 15 80 15 100"/><path class="gloss w" d="M84.6 0 C84.6 17 54 5 54 30 V66 C54 94 15 80 15 100"/><path class="edge n" d="M50 0 C50 7 104 3 104 15 V85 C104 97 50 93 50 100"/><path class="body n" d="M50 0 C50 7 104 3 104 15 V85 C104 97 50 93 50 100"/><path class="lit n" d="M50 0 C50 7 104 3 104 15 V85 C104 97 50 93 50 100"/><path class="gloss n" d="M50 0 C50 7 104 3 104 15 V85 C104 97 50 93 50 100"/></svg>
+    <h2 class="left">First, it needed a&nbsp;body.</h2>
+    <div class="right big">
+      <p>Apple stopped making the iPod. The songs stayed. So did the habit: thumb on a wheel, eyes somewhere else.</p>
+      <p>Then a small player called the Innioasis Y2 turned up with a wheel, a bright screen and a slot for a memory card. It had everything an iPod has, except the iPod.</p>
+    </div>
+  </div>
+</section>
+
+<section class="poster" data-poster="violet">
+  <div class="in">
+    <svg class="cable" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true"><path class="edge w" d="M15 0 C15 30 22 60 22 100"/><path class="body w" d="M15 0 C15 30 22 60 22 100"/><path class="lit w" d="M15 0 C15 30 22 60 22 100"/><path class="gloss w" d="M15 0 C15 30 22 60 22 100"/><path class="edge n" d="M50 0 V30"/><path class="body n" d="M50 0 V30"/><path class="lit n" d="M50 0 V30"/><path class="gloss n" d="M50 0 V30"/></svg>
+    <figure class="frame left5"><img src="assets/iridium-dark-home.png" width="480" height="360" loading="lazy" alt="Iridium's first menu on a dark background: iPod, Rockbox, Linux, Extras, Settings, Power Off"></figure>
+    <div class="right7">
+      <h2>Then, a&nbsp;stage.</h2>
+      <p class="big">Iridium is the Linux distribution forked from Y2Linux that runs on the Innioasis Y2. It is the first thing you see when the Y2 wakes. It asks one friendly question: who do you want to be today? Then it turns down the lights and lets the act on.</p>
+      <p class="big"><a href="iridium/">Meet Iridium</a></p>
+    </div>
+  </div>
+</section>
+
+<nav class="wall" aria-label="Four ways to use the player">
+  <a href="repriseos/" data-poster="pink"><div><h3>RepriseOS</h3><p>The iPod, if somebody had kept going.</p></div><div class="player"><img class="y2" src="assets/y2.webp" srcset="assets/y2-611.webp 611w, assets/y2.webp 1222w" sizes="(min-width: 64rem) 29vw, 50vw" width="1222" height="1979" loading="lazy" alt=""><div class="screen"><img src="assets/wheel/c-04.png" width="320" height="240" loading="lazy" alt="Cover Flow in RepriseOS"></div></div></a>
+  <a href="ipod-classic/" data-poster="lime"><div><h3>iPod classic</h3><p>Exactly as you left it.</p></div><div class="player"><img class="y2" src="assets/y2.webp" srcset="assets/y2-611.webp 611w, assets/y2.webp 1222w" sizes="(min-width: 64rem) 29vw, 50vw" width="1222" height="1979" loading="lazy" alt=""><div class="screen"><img src="assets/wheel/now-0.png" width="320" height="240" loading="lazy" alt="Now Playing on the iPod"></div></div></a>
+  <a href="rockbox/" data-poster="yellow"><div><h3>Rockbox</h3><p>For people who take the back off things.</p></div><div class="player"><img class="y2" src="assets/y2.webp" srcset="assets/y2-611.webp 611w, assets/y2.webp 1222w" sizes="(min-width: 64rem) 29vw, 50vw" width="1222" height="1979" loading="lazy" alt=""><div class="screen"><img src="assets/rockbox-audio.png" width="320" height="240" loading="lazy" alt="A song playing in Rockbox"></div></div></a>
+  <a href="lxde/" data-poster="cyan"><div><h3>Iridium Full</h3><p>For tinkerers: a Linux desktop. Not the daily pick.</p></div><div class="player"><img class="y2" src="assets/y2.webp" srcset="assets/y2-611.webp 611w, assets/y2.webp 1222w" sizes="(min-width: 64rem) 29vw, 50vw" width="1222" height="1979" loading="lazy" alt=""><div class="screen"><img src="assets/desktop.png" width="480" height="360" loading="lazy" alt="The Linux desktop on the player's screen"></div></div></a>
+</nav>
+
+<section class="poster" data-poster="yellow">
+  <div class="in">
+    <svg class="cable" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true"><path class="edge w" d="M22 0 C22 9 66 3 66 14 V29 C66 46 17 35 17 53 V82 C17 97 80.3 90 80.3 100"/><path class="body w" d="M22 0 C22 9 66 3 66 14 V29 C66 46 17 35 17 53 V82 C17 97 80.3 90 80.3 100"/><path class="lit w" d="M22 0 C22 9 66 3 66 14 V29 C66 46 17 35 17 53 V82 C17 97 80.3 90 80.3 100"/><path class="gloss w" d="M22 0 C22 9 66 3 66 14 V29 C66 46 17 35 17 53 V82 C17 97 80.3 90 80.3 100"/><path class="edge n" d="M50 0 C50 7 104 3 104 13 V88 C104 97 50 94 50 100"/><path class="body n" d="M50 0 C50 7 104 3 104 13 V88 C104 97 50 94 50 100"/><path class="lit n" d="M50 0 C50 7 104 3 104 13 V88 C104 97 50 94 50 100"/><path class="gloss n" d="M50 0 C50 7 104 3 104 13 V88 C104 97 50 94 50 100"/></svg>
+    <div class="left">
+      <h2>Then, a good&nbsp;lie.</h2>
+      <p class="big">The iPod’s software only knows one world: its own circuit board. vPod is a second circuit board, made of nothing. It sits between the two and answers every question with a straight face.</p>
+    </div>
+    <dl class="talk off">
+      <div><dt>“Where is my hard disk?”</dt><dd>Right here, says vPod, and holds out your memory card.</dd></div>
+      <div><dt>“Is somebody touching the wheel?”</dt><dd>A thumb. Clockwise. Quite fast, actually.</dd></div>
+      <div><dt>“Who is at the other end of this cable?”</dt><dd>Your old friend the computer. Go on, say hello.</dd></div>
+    </dl>
+    <p class="big off"><a href="vpod/">How vPod keeps the story straight</a></p>
+  </div>
+</section>
+
+<section class="poster" data-poster="cyan">
+  <div class="in">
+        <div class="left">
+      <h2>Your computer believes it&nbsp;too.</h2>
+      <p class="big">Plug it in and an iPod appears where iPods always appeared. Drag an album across, eject, walk out of the door.</p>
+      <a class="go" href="sync/">Plug it in</a>
+    </div>
+    <div class="plug right" aria-hidden="true">
+    <svg viewBox="0 0 80 158" aria-hidden="true">
+      <defs>
+        <linearGradient id="ps-shell" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#9ca3ad"/><stop offset=".13" stop-color="#d6dbe1"/><stop offset=".34" stop-color="#ffffff"/><stop offset=".56" stop-color="#f2f4f7"/><stop offset=".8" stop-color="#c8ced6"/><stop offset="1" stop-color="#8d949f"/></linearGradient>
+        <linearGradient id="ps-metal" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#7a818c"/><stop offset=".2" stop-color="#c8ced6"/><stop offset=".43" stop-color="#f5f7f9"/><stop offset=".68" stop-color="#b9c0ca"/><stop offset=".88" stop-color="#8a919c"/><stop offset="1" stop-color="#6e7580"/></linearGradient>
+        <linearGradient id="ps-boot" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#8d949e"/><stop offset=".2" stop-color="#d2d6dc"/><stop offset=".45" stop-color="#ffffff"/><stop offset=".72" stop-color="#d9dde2"/><stop offset="1" stop-color="#969da7"/></linearGradient>
+      </defs>
+      <path d="M33.5 0h13v27c0 6 2.5 10.5 6.5 15H27c4-4.5 6.5-9 6.5-15z" fill="url(#ps-boot)" stroke="#8d949e" stroke-width=".8"/>
+        <rect x="32.8" y="9" width="14.4" height="2.4" rx="1.2" fill="#9ea5af" opacity=".75"/><rect x="31.8" y="17" width="16.4" height="2.4" rx="1.2" fill="#9ea5af" opacity=".75"/><rect x="30.2" y="25" width="19.6" height="2.4" rx="1.2" fill="#9ea5af" opacity=".75"/>
+        <rect x="25.5" y="116" width="29" height="37" rx="4.5" fill="url(#ps-metal)" stroke="#6e7580" stroke-width=".9"/>
+        <rect x="17.5" y="40" width="45" height="80" rx="6.5" fill="url(#ps-shell)" stroke="#8d949e" stroke-width=".9"/>
+        <rect x="22.6" y="47" width="4.4" height="62" rx="2.2" fill="#ffffff" opacity=".6"/>
+        <rect x="27.6" y="127.2" width="24.8" height="2.1" rx="1.05" fill="#ffffff" opacity=".55"/>
+        <rect x="29" y="145.5" width="22" height="1.8" rx=".9" fill="#565d67" opacity=".8"/>
+    </svg>
+    </div>
+    <ul class="hosts"><li>Finder</li><li>iTunes</li><li>Apple Devices</li><li>Rhythmbox</li></ul>
+  </div>
+</section>
+
+<section class="poster" data-poster="pink">
+  <div class="in">
+    <h2 class="left">Then it was&nbsp;Monday.</h2>
+    <p class="big right">What do you do with an iPod now? The same as ever, with fewer interruptions. Pick a day.</p>
+    <ul class="week">
+      <li><a href="days/#monday">Monday <span>the 7:42</span></a></li>
+      <li><a href="days/#tuesday">Tuesday <span>a song from a café</span></a></li>
+      <li><a href="days/#wednesday">Wednesday <span>flour on both hands</span></a></li>
+      <li><a href="days/#thursday">Thursday <span>the back seat</span></a></li>
+      <li><a href="days/#friday">Friday <span>eleven hours by train</span></a></li>
+      <li><a href="days/#saturday">Saturday <span>a box in the attic</span></a></li>
+      <li><a href="days/#sunday">Sunday <span>the good headphones</span></a></li>
+    </ul>
+    <p class="big"><a href="examples/">More small moments, and what to press for each</a></p>
+  </div>
+</section>
+<section class="poster" data-poster="night">
+  <div class="in">
+    <h2 class="left">And then it learned new&nbsp;tricks.</h2>
+    <p class="big right">No iPod ever went looking for Wi-Fi. This one does, in the iPod’s own handwriting, so nothing feels bolted on.</p>
+    <ul class="strip">
+      <!-- strip --><li><figure class="frame"><img src="assets/wheel/more-0.png" width="320" height="240" loading="lazy" alt="Get More in RepriseOS"><figcaption>Games, small apps and additions, from inside the iPod.</figcaption></figure></li>
+      <li><figure class="frame"><img src="assets/game-bejeweled.png" width="320" height="240" loading="lazy" alt="Bejeweled on the iPod: a full board, one red gem selected"><figcaption>Bejeweled, running right on the wheel.</figcaption></figure></li>
+      <li><figure class="frame"><img src="assets/game-pacman.png" width="320" height="240" loading="lazy" alt="PAC-MAN played with the click wheel, 70 points on stage 1"><figcaption>PAC-MAN, seventy points in.</figcaption></figure></li>
+      <li><figure class="frame"><img src="assets/ytm.png" width="320" height="240" loading="lazy" alt="YouTube Music in RepriseOS"><figcaption>YouTube Music, found with a thumb.</figcaption></figure></li>
+      <li><figure class="frame"><img src="assets/radio.png" width="480" height="360" loading="lazy" alt="Bluetooth and Wi-Fi in the iPod’s Settings"><figcaption>Bluetooth and Wi-Fi, right where you’d look.</figcaption></figure></li>
+      <li><figure class="frame"><img src="assets/iridium-dark-quickmenu.png" width="480" height="360" loading="lazy" alt="Iridium’s Quick Menu"><figcaption>A hidden menu over whatever is playing. Hold <span class="ug ug-back" role="img" aria-label="Menu/Back" title="Menu/Back"></span> and <span class="ug ug-ok" role="img" aria-label="Select/OK" title="Select/OK"></span> together.</figcaption></figure></li>
+      <li><figure class="frame"><img src="assets/extras-progress.png" width="480" height="360" loading="lazy" alt="A game downloading"><figcaption>A new game, on its way through the air.</figcaption></figure></li><!-- /strip -->
+    </ul>
+    <p><strong>On every firmware, at any time.</strong> Hold <strong><span class="ug ug-back" role="img" aria-label="Menu/Back" title="Menu/Back"></span></strong> and <strong><span class="ug ug-ok" role="img" aria-label="Select/OK" title="Select/OK"></span></strong> together. The Quick Menu opens over whatever is playing, with Bluetooth, Wi-Fi and Audio Output settings inside. Press <strong><span class="ug ug-back" role="img" aria-label="Menu/Back" title="Menu/Back"></span></strong> to close it. On Rockbox, PodBox and RockPod, the Wi-Fi and Bluetooth add-ons are a work in progress; the Quick Menu still works there.</p>
+    <p class="small">Game names, pictures and characters belong to their owners and are shown for archival, fair-use purposes. You must own a copy lawfully to play a game; the Iridium and vPod developers accept no liability for use against the terms of purchase.</p>
+  </div>
+</section>
+
+<section class="poster" data-poster="lime">
+  <div class="in">
+    <h2 class="off">It isn’t finished.</h2>
+    <div class="off big">
+      <p>Music, syncing, YouTube Music, games and Cover Flow run on a real Y2 today, and Rockbox plays films. Other things still go wrong: Bluetooth doesn’t always switch on, and films stutter in RepriseOS. <a href="progress/">What works so far</a> has a line for every feature.</p>
+      <p>Recording your voice and listening to FM radio don’t work yet either. <a href="ipod-classic/#not-yet">What we have in mind for them</a> is quite something.</p>
+      <p><strong>RepriseOS and Rockbox preview releases are available for the Innioasis Y2 in Innioasis Updater CE.</strong> Preview builds for <a href="https://github.com/y1-community/podbox-vpod/releases/tag/26.12.19">PodBox</a>, <a href="https://github.com/y1-community/rockpod-vpod/releases/tag/5.5">RockPod</a>, <a href="https://github.com/y1-community/ipod-classic-vpod/releases/tag/2.0.5">iPod classic</a> and <a href="https://github.com/ryan-specter/y2linux-vpod/releases/tag/0.9.0">Iridium Full</a> are on GitHub, with more to land in Updater CE in the future. Take the microSD card out before you install, and put it in when the player has started and asks for it. A new card is erased then, so copy your files off it first. <a href="guide/#card">What happens to the card</a>.</p>
+      <p class="updater-actions"><a class="go" href="#preview">Try a preview build</a> <a class="go" href="https://discord.gg/zHrT2zrcek">Discord</a></p>
+      <p id="discord"><strong>Discord:</strong> <a href="https://discord.gg/zHrT2zrcek">Innioasis / Timmkoo mod community</a>. Report a bug by <a href="https://github.com/ryan-specter/y2linux-vpod/issues/new">opening a new issue</a>.</p>
+    </div>
+      <p><strong>Choose your iPod Classic firmware.</strong> These are the iPod Classic firmwares available to install on an Innioasis Y2. The project runs the firmware you choose: the one you remember, the community builds that keep it moving, or a Rockbox fork with a different plan. Forks sit at the top; RepriseOS and Rockbox are the recommended picks for most people. Iridium Full waits at the bottom for power users, tinkerers and developers who want the Linux desktop. For everyday listening, choose RepriseOS or Rockbox. Every firmware is its own install.</p>
+      <div class="scroll preview" id="preview"><table><thead><tr><th>Firmware</th><th>What it is</th><th>Preview</th><th>Issues</th></tr></thead><tbody>
+      <tr><th>PodBox (fork)</th><td>A Rockbox fork by Anthony Fletcher, with its own layout and changes.</td><td><a href="https://github.com/y1-community/podbox-vpod/releases/tag/26.12.19">Preview 26.12.19</a></td><td><a class="go" href="https://github.com/ryan-specter/y2linux-vpod/issues/new">Report issues</a></td></tr>
+      <tr><th>RockPod (fork)</th><td>A Rockbox fork by nuxcodes, with another take on the classic.</td><td><a href="https://github.com/y1-community/rockpod-vpod/releases/tag/5.5">Preview 5.5</a></td><td><a class="go" href="https://github.com/ryan-specter/y2linux-vpod/issues/new">Report issues</a></td></tr>
+      <tr><th>RepriseOS (recommended)</th><td>The iPod software continued, with Wi-Fi, Bluetooth, YouTube Music and Get More on the Y2.</td><td><a href="https://github.com/y1-community/repriseos-vpod/releases/tag/0.5.5">Preview 0.5.5</a></td><td><a class="go" href="https://github.com/ryan-specter/y2linux-vpod/issues/new">Report issues</a></td></tr>
+      <tr><th>Rockbox (recommended)</th><td>The most feature-complete and stable Rockbox port for the Y2, running the stable iPod Classic Rockbox firmware: folders, FLAC and Ogg, plugins and themes.</td><td><a href="https://github.com/y1-community/rockbox-vpod/releases/tag/4.0">Preview 4.0</a></td><td><a class="go" href="https://github.com/ryan-specter/y2linux-vpod/issues/new">Report issues</a></td></tr>
+      <tr><th>iPod classic</th><td>Apple’s last iPod classic software, version 2.0.5, exactly as it was.</td><td><a href="https://github.com/y1-community/ipod-classic-vpod/releases/tag/2.0.5">Preview 2.0.5</a></td><td><a class="go" href="https://github.com/ryan-specter/y2linux-vpod/issues/new">Report issues</a></td></tr>
+      <tr><th>Iridium Full</th><td>For power users, tinkerers and developers: Iridium Full with the Linux desktop. For daily listening, choose RepriseOS or Rockbox.</td><td><a href="https://github.com/ryan-specter/y2linux-vpod/releases/tag/0.9.0">Preview 0.9.0</a></td><td><a class="go" href="https://github.com/ryan-specter/y2linux-vpod/issues/new">Report issues</a></td></tr>
+      </tbody></table></div>
+    <div class="off big">
+      <p>From 24 December 2026 the preview tree is frozen so people can open pull requests against a known tip. <a href="https://github.com/ryan-specter/y2linux-vpod/blob/main/docs/CODE-FREEZE.md">Read the freeze note</a>.</p>
+      <p><strong>This is a preview.</strong> Most of it works. Some things still go wrong. <a href="progress/#limits">Known problems today</a> is a short list, and <a href="progress/">What works so far</a> has a line for every feature.</p>
+    </div>
+  </div>
+</section>
+
+<section class="poster" data-poster="paper">
+  <div class="read">
+    <h2>What is vPod?</h2>
+    <p><strong>vPod is an iPod Classic emulator: an iPod emulator for the Innioasis Y2.</strong> It recreates the hardware inside an iPod classic, so the real iPod classic software, RepriseOS, Rockbox, PodBox and RockPod can run on the Innioasis Y2. vPod answers the guest firmware’s questions about the screen, click wheel, disk, sound, battery and USB cable. The guest firmware still runs its own menus and plays its own music.</p>
+    <h2>What is Iridium?</h2>
+    <p><strong>Iridium is the Linux distribution that runs underneath vPod.</strong> It is a fork of <a href="https://github.com/SchulzCode/Y2Linux">Y2Linux</a> made for the Innioasis Y2, with its own menu, first-time setup, storage tools, wireless controls and updates. The Linux desktop is part of the separate Iridium Full firmware. Iridium starts vPod for your chosen firmware, and steps back while the guest owns the screen and the cable.</p>
+    <p><a href="vpod/">How vPod works</a> / <a href="iridium/">More about Iridium</a> / <a href="how-it-was-built/">The technical story for developers</a></p>
+  </div>
+</section>
+
+<section class="poster" data-poster="pink">
+  <div class="in">
+    <h2>Nobody builds this alone.</h2>
+    <p class="big left">Iridium and vPod are made by <a href="https://ko-fi.com/teamslide">Ryan Specter</a> with AI coding tools (agentic development tools): Claude, Antigravity, Freebuff and Grok Build. They stand on years of patient, mostly unpaid work by people who took iPods apart because they loved them.</p>
+    <ul class="names crowd">
+      <li><strong><a href="https://www.rockbox.org">Rockbox</a></strong>twenty-five years of it</li>
+      <li><strong><a href="https://repriseos.com">RepriseOS</a></strong>who kept the iPod growing</li>
+      <li><strong><a href="https://github.com/spirk0/retailos-y1">retailos-y1</a></strong><a href="https://github.com/spirk0">spirk0</a>, who went first</li>
+      <li><strong><a href="https://github.com/davidmonterocrespo24/qemu-ipod-classic">qemu-ipod-classic</a></strong><a href="https://github.com/davidmonterocrespo24/qemu-ipod-classic">David Montero Crespo</a>, who mapped the boot</li>
+      <li><strong><a href="https://github.com/xXJSONDeruloXx/fliwheel">fliwheel</a></strong><a href="https://github.com/xXJSONDeruloXx/fliwheel">xXJSONDeruloXx</a>, click-wheel game runtime</li>
+      <li><strong><a href="https://github.com/daniel5151/clicky">clicky</a></strong><a href="https://github.com/daniel5151/clicky">daniel5151</a>, PP502x iPod research</li>
+      <li><strong><a href="https://github.com/SchulzCode/Y2Linux">Y2Linux</a></strong>who opened the player up</li>
+      <li><strong><a href="https://chikuma.ringum.net">Chikuma</a></strong><a href="https://chikuma.ringum.net">manz</a>, clean-room hardware and firmware notes</li>
+      <li><strong><a href="https://terminalbytes.com/reverse-engineering-ipod-classic-mikey-chip">Hemant Kumar</a></strong>who cracked Mikey, the headset remote chip</li>
+    </ul>
+    <p class="big"><a href="credits/">Everyone, and what we owe them</a></p>
+  </div>
+</section>
+
+</main>
+<!-- end --><footer class="end"><div>
+<div class="cols"><div><h2>Firmwares and players</h2><ul><li><a href="repriseos/">RepriseOS</a></li><li><a href="repriseos/extensions/">All extensions</a></li><li><a href="ipod-classic/">iPod classic</a></li><li><a href="rockbox/">Rockbox</a></li><li><a href="lxde/">Iridium Full desktop</a></li><li><a href="classy/">Classy compared</a></li><li><a href="cost/">Restomod cost</a></li></ul></div><div><h2>Guides</h2><ul><li><a href="guide/">Getting started</a></li><li><a href="guide/rockbox/">Rockbox first steps</a></li><li><a href="games/">Games</a></li><li><a href="everyday/">Everyday tasks</a></li><li><a href="controls/">Every button</a></li><li><a href="finding-your-way/">Every menu</a></li><li><a href="sync/">Your music</a></li></ul></div><div><h2>The project</h2><ul><li><a href="iridium/">Iridium</a></li><li><a href="vpod/">vPod</a></li><li><a href="days/">A week with it</a></li><li><a href="examples/">Everyday examples</a></li><li><a href="how-it-was-built/">How it was made</a></li><li><a href="progress/">What works so far</a></li><li><a href="get/">How to get it</a></li><li><a href="developers/">For developers</a></li><li><a href="credits/">People</a></li></ul></div><ul class="links"><li><a href="https://github.com/ryan-specter/y2linux-vpod">The code on GitHub</a></li></ul></div>
+<p class="small"><strong>vPod is an iPod Classic emulator: an iPod emulator for the Innioasis Y2.</strong> Iridium is the Linux distribution, forked from <a href="https://github.com/SchulzCode/Y2Linux">Y2Linux</a>, that runs it on the Innioasis Y2.</p>
+<p class="small">Iridium and vPod are made by <a href="https://ko-fi.com/teamslide">Ryan Specter</a> with AI coding tools (agentic development tools): Claude, Antigravity, Freebuff and Grok Build. This is a hobby project with no tie to Apple or Innioasis. iPod, iTunes and Finder are Apple’s names, used here to say what works with what. Every screen on this site is a real picture taken from the running software.</p>
+</div></footer><!-- /end -->
+<script src="assets/wheel/walk.js" defer></script>
+<script src="shared/wheel.js" defer></script>
+</body>
+</html>

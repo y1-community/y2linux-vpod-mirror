@@ -20,7 +20,7 @@ struct vcpu;   /* the live core, needed by the reset entry point below */
 
 #define S5L_DRAM_BASE        0x08000000u
 #define S5L_DRAM_DEFAULT_MB  64u
-#define S5L_DRAM_MAX_MB      96u         /* stops at 0x0E000000 below PV_BASE 0x0F000000 */
+#define S5L_DRAM_MAX_MB      256u        /* stops at 0x18000000 below eapp game section & PV_BASE 0x21000000 */
 #define S5L_DRAM_UNCACHED48  0x48000000u /* Rockbox MMU uncached DRAM mirror */
 #define S5L_DRAM_UNCACHED88  0x88000000u /* S5L8702 uncached DRAM mirror */
 
@@ -83,6 +83,7 @@ void s5l8702_update_direct(uint8_t *direct, int page0_mapped);
 
 /* Return host pointer inside DRAM or IRAM for guest addr..addr+len, else NULL. */
 uint8_t *s5l8702_ram_ptr(uint32_t addr, uint32_t len);
+int s5l8702_vpu_on(void);       /* 1: the guest's own player decodes films (VPOD_VPU=1) */
 
 /* The planar-YUV video plane the guest display controller has programmed.
  * A host decoder writes its Y/U/V frame into these guest buffers and the next
@@ -115,6 +116,9 @@ void s5l8702_video_set_decoder_active(int active);
  * decoder owns the plane); 0 when the decoder owns it but the guest points
  * the plane at a different buffer or layout without a host frame yet. */
 int s5l8702_video_frame_valid(void);
+
+/* 1 when the current plane still has the movie layout the host decoder owns. */
+int s5l8702_video_layout_held(void);
 
 /* Return alternate executable host address for guest VA 0..0x2000 when page 0
  * could not be mmap'd, else 0. */

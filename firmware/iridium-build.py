@@ -4,9 +4,9 @@
 This is the supported front end to `make-flash-package.py`. It picks what the
 player is for, then calls that script with the flags its presets need:
 
-    iridium    the full selector: RepriseOS, Rockbox 6G and iPod Classic
-               2.0.5, plus the Linux desktop when staged, every tool
-               (Video OS/Rockbox inputs are ignored)
+    iridium    the full selector: RepriseOS, Rockbox 6G, PodBox, RockPod and
+               iPod Classic 2.0.5, plus the Linux desktop when staged, every
+               tool (Video OS/Rockbox inputs are ignored)
     ipod       boots straight into the iPod software; the Iridium menu stays
                available for radio, networking and USB, and offers only
                "Restart iPod". Sealed by default: no SSH or VNC, ever
@@ -18,7 +18,12 @@ player is for, then calls that script with the flags its presets need:
 A firmware porter builds the `ipod` experience from a decrypted, unpacked
 image pair, or from an IPSW; a Rockbox fork builds `rockbox` from its zip. Both
 get a flashable package with the Wi-Fi, Bluetooth and FM firmware already in
-it, so the player needs no `system.img` copy after flashing.
+it, so the player needs no `system.img` copy after flashing. Every experience
+carries the same shared Classic firmware base (RepriseOS, Apple's 2.0.5 OS,
+Rockbox 6G, PodBox, RockPod, the extension set and, with `--desktop-root`, the
+desktop), so the build needs the cached Classic inputs too:
+`tools/fetch-first-install-inputs` and `tools/fetch-classic-firmware` set them
+up (or pass `--classic-* FILE` straight to `make-flash-package.py`).
 
 Examples (paths are examples; nothing here is downloaded):
 

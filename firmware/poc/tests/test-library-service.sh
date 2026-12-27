@@ -129,4 +129,92 @@ case "$out" in
     *) fail "the builder failure was not reported: $out" ;;
 esac
 
+# A pass over an unchanged library adds no backup: the watcher comes by every
+# five seconds and would push every older version out within half a minute.
+service() {
+    tool=$1; shift
+    IRIDIUM_SHARE="$tmp/mnt" IRIDIUM_VIEWS="$tmp/views" \
+    IRIDIUM_MANIFEST="$tmp/manifest" IRIDIUM_LIBRARY_STATE="$tmp/state" \
+    IRIDIUM_BACKUP="$tmp/backup" IRIDIUM_RUN="$tmp/run" \
+    IRIDIUM_LIBRARY_LOG="$tmp/log" IRIDIUM_SYNC_STAMP="$tmp/sync.stamp" \
+    PODIUM_STATE_FILE="$tmp/usb.disk" PODIUM_LIBRARY_BIN="$tool" sh "$here/../iridium-library" "$@"
+}
+rm -rf "$tmp/backup"
+service "$tmp/podium-library" sync >/dev/null
+service "$tmp/podium-library" sync >/dev/null
+[ "$(ls "$tmp/backup" | wc -l | tr -d ' ')" = 1 ] || fail "unchanged passes added backups: $(ls "$tmp/backup")"
+
+# It leaves no line in the log either, and a builder's progress goes to the
+# page that asked for the pass, not into the log.
+lines=$(wc -l < "$tmp/log")
+service "$tmp/podium-library" sync >/dev/null
+[ "$(wc -l < "$tmp/log")" = "$lines" ] || fail "an unchanged pass wrote to the log: $(tail -n 2 "$tmp/log")"
+printf '#!/bin/sh\necho "@progress 40 Adding album artwork"\necho "4 tracks"\n' > "$tmp/talks"
+chmod 755 "$tmp/talks"
+service "$tmp/talks" sync > "$tmp/page"
+grep -q "^@progress 40 Adding album artwork" "$tmp/page" || fail "the progress did not reach the page"
+grep -q "^4 tracks" "$tmp/log" || fail "the builder's own line is not in the log"
+grep -q "@progress" "$tmp/log" && fail "progress lines went into the log"
+
+# (The stop finds its watcher through /proc, so this part runs on Linux only.)
+if [ -d /proc/self ]; then
+# Stopping the watcher in the middle of a pass lets the pass finish, removes
+# its lock and leaves no process behind.
+printf '#!/bin/sh\necho start >> "%s/pass"\nsleep 2\necho end >> "%s/pass"\n' "$tmp" "$tmp" > "$tmp/slow"
+chmod 755 "$tmp/slow"
+service "$tmp/slow" watch >/dev/null 2>&1 &
+watcher=$!
+n=0; until [ -s "$tmp/pass" ] || [ "$n" -ge 50 ]; do sleep 0.1; n=$((n + 1)); done
+service "$tmp/slow" stop
+[ "$(tail -n 1 "$tmp/pass")" = end ] || fail "the stop cut a pass off"
+[ ! -e "$tmp/run/library.lock" ] || fail "the stopped watcher left its lock"
+kill -0 "$watcher" 2>/dev/null && fail "the watcher still runs"
+fi
+
+# Iridium's YouTube Music page: its songs and playlists wait in the queue, and
+# "put" moves them to the card without touching the library.
+queue="$tmp/yt/ytmusic/song.page"
+page() {
+    IRIDIUM_YT_STATE_DIR="$tmp/yt" IRIDIUM_EXPERIENCE="$tmp/experience" \
+        service "$tmp/podium-library" "$@"
+}
+mkdir -p "$queue"
+echo one > "$queue/One.m4a"
+echo two > "$queue/Two.m4a"
+echo half > "$queue/Three.m4a.part"
+printf '#EXTM3U\n#PLAYLIST:Road\n#EXTINF:1,One\n#IRIDIUM-ID:1\n/Music/YTMusic/One.m4a\n#EXTINF:2,Two\n#IRIDIUM-ID:2\n/Music/YTMusic/Two.m4a\n#EXTINF:3,Mine\n/Music/gone.mp3\n' \
+    > "$queue/Road.m3u8"
+cp "$queue/Road.m3u8" "$tmp/road"
+before=$(cksum < "$tmp/mnt/iPod_Control/iTunes/iTunesDB")
+page put > "$tmp/page" || fail "put returned an error: $(cat "$tmp/page")"
+[ "$(cat "$tmp/mnt/Music/YTMusic/One.m4a" "$tmp/mnt/Music/YTMusic/Two.m4a")" = "$(printf 'one\ntwo')" ] ||
+    fail "put did not bring the songs"
+cmp "$tmp/road" "$tmp/mnt/Playlists/Road.m3u8" || fail "put did not bring the playlist"
+[ "$(ls "$queue")" = Three.m4a.part ] || fail "put left something behind or took half a file: $(ls "$queue")"
+[ "$(cksum < "$tmp/mnt/iPod_Control/iTunes/iTunesDB")" = "$before" ] || fail "put changed the library"
+
+# "saved" gives that playlist without the song whose file is gone. The entry that
+# YouTube Music did not write stays, whatever became of its file.
+rm "$tmp/mnt/Music/YTMusic/One.m4a"
+page saved Road.m3u8 > "$tmp/page"
+sed '3,5d' "$tmp/road" | cmp - "$tmp/page" || fail "saved kept the missing song or lost another: $(cat "$tmp/page")"
+[ -z "$(page saved None.m3u8)" ] || fail "saved invented a playlist"
+
+# A computer has the card: the songs wait, and the page can say why.
+echo four > "$queue/Four.m4a"
+touch "$tmp/usb.disk"
+rc=0; page put > "$tmp/page" || rc=$?
+rm "$tmp/usb.disk"
+[ "$rc" = 4 ] && grep -q "^error	Your computer is using this iPod" "$tmp/page" && [ -s "$queue/Four.m4a" ] ||
+    fail "put wrote to a card that a computer has ($rc)"
+
+# "add" ends in the library, but not on a package that only starts Rockbox.
+echo single=rockbox:podbox > "$tmp/experience"
+page add > "$tmp/page" || fail "add failed for Rockbox: $(cat "$tmp/page")"
+[ -s "$tmp/mnt/Music/YTMusic/Four.m4a" ] || fail "add did not bring the song for Rockbox"
+grep -q "library updated" "$tmp/page" && fail "add made an iPod library on a Rockbox package"
+echo single=reprise > "$tmp/experience"
+page add > "$tmp/page" || fail "add failed: $(cat "$tmp/page")"
+grep -q "library updated" "$tmp/page" || fail "add did not update the library"
+
 echo "test-library-service: ok"

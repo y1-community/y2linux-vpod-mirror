@@ -37,7 +37,17 @@
  *                  rebuilt when the tree is missing, so a start that
  *                  changes nothing leaves the last tree alone.
  *
- * Usage: podium-library [--force] [--ingest DIR] [--views DIR]
+ *   --beside DIR   for an iPod that is running, which alone may write its
+ *                  drive then: leave the drive as it is and put the new
+ *                  database, pictures and play counts into the one file
+ *                  DIR/library (pack() below). The iPod writes them itself.
+ *                  The hidden originals wait for the next plain run
+ *
+ * Covers and playlists: the iPod shows a cover only from iPod_Control/Artwork
+ * (podium-artwork.h) and lists only the playlists in the iTunesDB, so each
+ * .m3u8 of the card's Playlists folder is written there (podium-playlists.h).
+ *
+ * Usage: podium-library [--force] [--ingest DIR] [--views DIR] [--beside DIR]
  *            [--in-place] [--state FILE] DISK_DIR MANIFEST ROOT...
  * --in-place and --state are accepted for the library service, whose older
  * callers pass them: scanning is always in place, and the manifest's .sig
@@ -47,6 +57,7 @@
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -79,14 +90,53 @@ struct track {
     uint32_t size, ms, kbps, rate, number, year, media;
     const char *type_code;        /* 4-character file type, e.g. "MP3 " */
     const char *type_text;        /* the type name the iPod shows */
+    int cover;                    /* the file carries a picture */
+    uint32_t place;               /* where it stood in the library before (keep_places) */
 };
 
 static struct track *tracks;
 static int n_tracks;
+static int unfinished;            /* something waits for the next run: do not mark this one as done */
+static volatile sig_atomic_t hurry;  /* SIGTERM: an iPod system wants the drive, finish what is begun */
+static const char *beside;        /* --beside: the folder for what a running iPod writes to the drive itself */
+static int keep_yt_originals = 1; /* 0 after --no-yt-originals: no hidden copy of Music/YTMusic */
+static char made[8][64];          /* and its files so far, in the order the iPod has to write them */
+static int n_made;
 
 /* ------------------------------------------------------------------ */
 /* Small helpers                                                       */
 /* ------------------------------------------------------------------ */
+
+/* Where the drive's file `rel` is written: on the drive, or with --beside in
+ * the folder for it. */
+static const char *written(char *out, size_t n, const char *disk, const char *rel)
+{
+    if (!beside) {
+        snprintf(out, n, "%s/%s", disk, rel);
+        return out;
+    }
+    int i = 0;
+    while (i < n_made && strcmp(made[i], rel)) i++;
+    if (i == n_made && i < (int)(sizeof made / sizeof made[0])) snprintf(made[n_made++], sizeof made[0], "%s", rel);
+    snprintf(out, n, "%s/%s", beside, strrchr(rel, '/') + 1);
+    return out;
+}
+
+/* Put `n` bytes in the place of the file `path`, whole or not at all.
+ * Returns 0, or -1 with errno. */
+static int replace_file(const char *path, const void *b, size_t n)
+{
+    char tmp[1300];
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    FILE *f = fopen(tmp, "wb");
+    int ok = f && fwrite(b, 1, n, f) == n && fflush(f) == 0 && fsync(fileno(f)) == 0;
+    if (f && fclose(f) != 0) ok = 0;
+    if (ok && rename(tmp, path) == 0) return 0;
+    int why = errno;
+    unlink(tmp);
+    errno = why;
+    return -1;
+}
 
 /* Big-endian reads used by ID3 and MP4. */
 static uint32_t be32(const uint8_t *p) { return (uint32_t)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]; }
@@ -183,6 +233,7 @@ static uint32_t mp3_id3(FILE *f, struct track *t)
         else if (!strcmp(id, "TCON") || !strcmp(id, "TCO")) id3_text(t->genre, b, fs);
         else if (!strcmp(id, "TRCK") || !strcmp(id, "TRK")) { id3_text(tmp, b, fs); t->number = (uint32_t)atoi(tmp); }
         else if (!strcmp(id, "TYER") || !strcmp(id, "TDRC") || !strcmp(id, "TYE")) { id3_text(tmp, b, fs); t->year = (uint32_t)atoi(tmp); }
+        else if (!strcmp(id, "APIC") || !strcmp(id, "PIC")) t->cover = 1;
         i += hdr + fs;
     }
     free(buf);
@@ -320,6 +371,7 @@ static int mp4_read(FILE *f, struct track *t)
         if ((it = mp4_find(f, il, ie, "\xa9gen", &len))) mp4_text(f, it, len, t->genre);
         if ((it = mp4_find(f, il, ie, "\xa9" "day", &len))) { char y[TEXT_MAX] = { 0 }; mp4_text(f, it, len, y); t->year = (uint32_t)atoi(y); }
         if ((it = mp4_find(f, il, ie, "trkn", &len))) t->number = mp4_number(f, it, len, 2);
+        t->cover = mp4_find(f, il, ie, "covr", &len) != 0;
     }
     if (t->ms) t->kbps = (uint32_t)((uint64_t)t->size * 8 / t->ms);
     return 0;
@@ -494,6 +546,12 @@ static void mhod_position(struct buf *b, uint32_t pos)
     rec_end(b, at);
 }
 
+/* Bytes in a track record's header, as Finder writes it. A shorter one is
+ * legal for the iPod's own software, but RepriseOS's Folder Sync reads fields
+ * up to 0x268 and refuses the whole database ("iTunesDB track size bad") over
+ * a single short record, so one song added here stopped every later import. */
+#define MHIT_HEADER 0x270
+
 /* One track record with its string records. dbid is the 64-bit persistent id
  * stored at mhit+0x70; callers pass a unique value when merging into an
  * existing database so new tracks never collide with computer-synced ids. */
@@ -501,7 +559,7 @@ static void mhit(struct buf *b, uint32_t id, uint64_t dbid, const struct track *
 {
     int mp3 = !strcmp(t->type_code, "MP3 ");
     uint32_t strings = 2 + !!t->album[0] + !!t->artist[0] + !!t->genre[0] + 1;
-    size_t at = rec_start(b, "mhit", 0xf4);
+    size_t at = rec_start(b, "mhit", MHIT_HEADER);
     u32(b, strings); u32(b, id); u32(b, 1);
     /* the 4-character type is stored as a little-endian integer, i.e. reversed */
     for (int i = 3; i >= 0; i--) u8(b, (uint8_t)t->type_code[i]);
@@ -520,7 +578,8 @@ static void mhit(struct buf *b, uint32_t id, uint64_t dbid, const struct track *
     u8(b, 0); u8(b, t->media == MEDIA_MOVIE);        /* 0xb0: lyrics flag, movie flag */
     zero(b, 0xd0 - 0xb2);
     u32(b, t->media);                                /* 0xd0: media type */
-    rec_header_end(b, at, 0xf4);
+    rec_header_end(b, at, MHIT_HEADER);
+    set32(b, at + 0x12c, t->size);                   /* the file's size once more, as Finder repeats it */
     mhod_string(b, 1, t->title);
     mhod_string(b, 2, location);
     if (t->album[0]) mhod_string(b, 3, t->album);
@@ -714,9 +773,14 @@ static void track_location(int i, const struct track *t, const char *disk,
         for (const char *p = rel; *p && o + 1 < cn; p++)
             colon[o++] = (*p == '/') ? ':' : *p;
         colon[o] = 0;
-        return;
-    }
-    ipod_name(i, t, colon, cn, slash, sn);
+    } else
+        ipod_name(i, t, colon, cn, slash, sn);
+    /* The iPod's film check wants ".m4v" or ".mp4" and does not lower every
+     * letter of a longer path, so FILM.MP4 never started. A FAT or HFS+ card
+     * finds the file under either spelling. */
+    char *dot = t->media == MEDIA_MOVIE ? strrchr(colon, '.') : NULL;
+    for (; dot && *dot; dot++)
+        if (*dot >= 'A' && *dot <= 'Z') *dot += 'a' - 'A';
 }
 
 /* True when the volume already carries an iTunesDB that this builder did
@@ -1289,6 +1353,60 @@ static int copy_file_atomic(const char *from, const char *to)
     return rc;
 }
 
+/* Give every track record of a valid database a header of MHIT_HEADER bytes.
+ * The added fields are zero, except the repeated file size. Earlier builds of
+ * this tool, and other sync programs, wrote shorter ones. The caller signs the
+ * result. Returns how many records grew, or -1 without memory (*pb is then
+ * unchanged). */
+static int find_mhsd(const uint8_t *b, size_t n, uint32_t want_type,
+                     size_t *off, uint32_t *hdr, uint32_t *tot);
+static int widen_tracks(uint8_t **pb, size_t *pn)
+{
+    const uint8_t *b = *pb;
+    size_t sd;
+    uint32_t sd_hdr, sd_tot;
+    if (!find_mhsd(b, *pn, 1, &sd, &sd_hdr, &sd_tot)) return 0;
+    size_t list = sd + sd_hdr, end = sd + sd_tot;
+    if (list + 0x0c > end || memcmp(b + list, "mhlt", 4) != 0) return 0;
+    size_t first = list + rd32(b + list + 4), o = first;
+    uint32_t count = rd32(b + list + 8);
+    int grown = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        if (o + 0x28 > end || memcmp(b + o, "mhit", 4) != 0) return 0;
+        uint32_t hdr = rd32(b + o + 4), tot = rd32(b + o + 8);
+        if (hdr < 0x28 || tot < hdr || tot > end - o) return 0;   /* damaged: not ours to rewrite */
+        grown += hdr < MHIT_HEADER;
+        o += tot;
+    }
+    if (!grown) return 0;
+
+    uint8_t *out = calloc(1, *pn + (size_t)grown * MHIT_HEADER);
+    if (!out) return -1;
+    memcpy(out, b, first);
+    size_t w = first;
+    o = first;
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t hdr = rd32(b + o + 4), tot = rd32(b + o + 8);
+        uint32_t wide = hdr < MHIT_HEADER ? MHIT_HEADER : hdr;
+        memcpy(out + w, b + o, hdr);
+        memcpy(out + w + wide, b + o + hdr, tot - hdr);
+        wr32(out + w + 4, wide);
+        wr32(out + w + 8, tot - hdr + wide);
+        if (hdr <= 0x12c)
+            wr32(out + w + 0x12c, rd32(b + o + 0x24));
+        w += tot - hdr + wide;
+        o += tot;
+    }
+    memcpy(out + w, b + o, *pn - o);
+    uint32_t added = (uint32_t)(w - o);
+    wr32(out + sd + 8, sd_tot + added);
+    wr32(out + 8, rd32(b + 8) + added);
+    *pn += added;
+    free(*pb);
+    *pb = out;
+    return grown;
+}
+
 /* Make the main iTunesDB structurally sound and signed for the active GUID.
  * A damaged main database is restored from the guest's newest valid backup.
  * Returns 0 when the main database is valid at return, 1 when no valid copy
@@ -1324,10 +1442,12 @@ static int itunesdb_repair(const char *disk, const char *guid_hex)
     int rc = 0;
     if (rd32(b + 0x10) >= 0x30) {
         if (!have_guid) { free(b); return -1; }
+        int grown = widen_tracks(&b, &n);
+        if (grown < 0) { free(b); return -1; }
         uint8_t old[20];
         memcpy(old, b + 0x58, 20);
         if (!hash58_sign(b, n, guid)) { free(b); return -1; }
-        if (memcmp(old, b + 0x58, 20) != 0) {
+        if (grown || memcmp(old, b + 0x58, 20) != 0) {
             char tmp[1300];
             snprintf(tmp, sizeof tmp, "%s.tmp", path);
             FILE *out = fopen(tmp, "wb");
@@ -1410,6 +1530,9 @@ static int load_vpod_name(const char *disk)
  * signed for it, as version 0x30: without that a Classic shows "No Music" and
  * Finder and iTunes say that the iPod's contents could not be read and offer
  * only Restore (Y2 and macOS, 2026-12-22). */
+static int artwork_apply(const char *disk, uint8_t *db, size_t n, int ours);
+static int playlists_apply(const char *disk, uint8_t **pdb, size_t *pn);
+static void playcounts_follow(const char *disk, const uint8_t *db, size_t n);
 static int write_outputs(const char *disk, const char *manifest, const char *guid_hex)
 {
     uint8_t guid[8];
@@ -1456,20 +1579,22 @@ static int write_outputs(const char *disk, const char *manifest, const char *gui
     rec_end(&b, pl);
     rec_end(&b, sd);
     rec_end(&b, db);
+    (void)artwork_apply(disk, b.p, b.n, 1);
+    (void)playlists_apply(disk, &b.p, &b.n);
     if ((guid_hex && guid_from_text(guid_hex, guid)) || read_device_guid(disk, guid)) {
         b.p[db + 0x10] = 0x30;
         hash58_sign(b.p + db, b.n - db, guid);
     } else
         fprintf(stderr, "podium-library: no GUID; a computer will not accept this iTunesDB\n");
 
-    snprintf(path, sizeof(path), "%s/iPod_Control", disk);
-    mkdir(path, 0700);                               /* may already exist */
-    snprintf(path, sizeof(path), "%s/iPod_Control/iTunes", disk);
-    mkdir(path, 0700);
-    snprintf(path, sizeof(path), "%s/iPod_Control/iTunes/iTunesDB", disk);
-    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
-    FILE *f = fopen(tmp, "wb");
-    if (!f || fwrite(b.p, 1, b.n, f) != b.n || fclose(f) || rename(tmp, path)) {
+    if (!beside) {
+        snprintf(path, sizeof(path), "%s/iPod_Control", disk);
+        mkdir(path, 0700);                           /* may already exist */
+        snprintf(path, sizeof(path), "%s/iPod_Control/iTunes", disk);
+        mkdir(path, 0700);
+    }
+    playcounts_follow(disk, b.p, b.n);
+    if (replace_file(written(path, sizeof path, disk, "iPod_Control/iTunes/iTunesDB"), b.p, b.n) != 0) {
         perror("podium-library: iTunesDB");
         return -1;
     }
@@ -1482,7 +1607,7 @@ static int write_outputs(const char *disk, const char *manifest, const char *gui
         fprintf(mf, "%s\t%s\n", slash, tracks[i].path);
     }
     if (fclose(mf) || rename(tmp, manifest)) { perror("podium-library: manifest"); return -1; }
-    if (named)
+    if (named && !beside)
         write_name_file(disk, vpod_name);
     return 0;
 }
@@ -1492,8 +1617,9 @@ static int write_outputs(const char *disk, const char *manifest, const char *gui
 /* ------------------------------------------------------------------ */
 
 /* FNV-1a over every candidate file's path, size and modification time.
- * Cheap: one stat per file, no file is opened. */
-static uint64_t sig_hash = 1469598103934665603ull;
+ * Cheap: one stat per file, no file is opened. The service comes by every five
+ * seconds, so a card on which nothing changed must cost next to nothing. */
+static uint64_t sig_hash;
 static void sig_mix(const void *p, size_t n)
 {
     const uint8_t *b = p;
@@ -1512,7 +1638,8 @@ static void sig_walk(const char *dir, int depth)
         struct stat st;
         if (snprintf(p, sizeof(p), "%s/%s", dir, e->d_name) >= (int)sizeof(p) || stat(p, &st)) continue;
         if (S_ISDIR(st.st_mode)) { sig_walk(p, depth + 1); continue; }
-        if (!supported(e->d_name)) continue;
+        const char *dot = strrchr(e->d_name, '.');
+        if (!supported(e->d_name) && (!dot || strcasecmp(dot, ".m3u8"))) continue;
         sig_mix(p, strlen(p));
         sig_mix(&st.st_size, sizeof(st.st_size));
         sig_mix(&st.st_mtime, sizeof(st.st_mtime));
@@ -1609,6 +1736,22 @@ static void loc_list_free(struct loc_list *l)
     l->n = l->cap = 0;
 }
 
+/* The text record of `kind` (2: location) of the track record t of `len` bytes. */
+static int mhit_text(const uint8_t *t, uint32_t len, uint32_t kind, char *out, size_t n)
+{
+    for (uint32_t o = rd32(t + 4); o + 0x28 <= len && rd32(t + o + 8) >= 0x18 && rd32(t + o + 8) <= len - o; o += rd32(t + o + 8)) {
+        uint32_t bytes = rd32(t + o + 0x1c);
+        if (rd32(t + o + 0xc) != kind || bytes > rd32(t + o + 8) - 0x28) continue;
+        if (rd32(t + o + 0x20) == 2) snprintf(out, n, "%.*s", (int)bytes, (const char *)t + o + 0x28);
+        else utf16le_to_utf8(t + o + 0x28, bytes, out, n);
+        return out[0] != 0;
+    }
+    return 0;
+}
+
+#include "podium-artwork.h"
+#include "podium-playlists.h"
+
 /* Walk mhsd type 1 (mhlt) to collect existing location strings, highest
  * track id, highest 64-bit dbid, track count, and byte offset right after the
  * last mhit where new mhit records can be inserted. */
@@ -1671,6 +1814,8 @@ static int scan_mhlt(const uint8_t *b, size_t n, struct loc_list *locs,
     *ins_off_out = mo;
     return 1;
 }
+
+#include "podium-playcounts.h"
 
 /* Append new_ids[0..n_add-1] as mhip entries to the master playlist inside
  * mhsd ds_type (2 or 3). Every non-master playlist (user, smart, podcast) and
@@ -1799,13 +1944,47 @@ static int track_is_player_local(const struct track *t, const char *disk, size_t
     return 1;
 }
 
+/* A song that was fetched again has another size than its record tells: renew
+ * what the record says about the file and let it ask for its cover again. Its
+ * play count, rating and playlists stay. Only the tracks of the last walk are
+ * looked at, the player's own. Returns how many records changed. */
+static int renew_records(const char *disk, uint8_t *db, size_t n)
+{
+    static struct track key;
+    char loc[1024];
+    size_t sd;
+    uint32_t head, len;
+    int renewed = 0;
+    if (!find_mhsd(db, n, 1, &sd, &head, &len)) return 0;
+    size_t end = sd + len, o = sd + head;
+    uint32_t count = rd32(db + o + 8);
+    for (o += rd32(db + o + 4); count-- && o + 0x40 <= end; o += rd32(db + o + 8)) {
+        uint8_t *t = db + o;
+        uint32_t th = rd32(t + 4), tl = rd32(t + 8);
+        if (tl < th || tl > end - o || th < 0x40) break;
+        if (!rd32(t + 0x24) || !mhit_text(t, tl, 2, loc, sizeof loc)) continue;
+        snprintf(key.path, sizeof key.path, "%s%s", disk, loc);
+        for (char *c = key.path + strlen(disk); *c; c++) if (*c == ':') *c = '/';
+        const struct track *song = bsearch(&key, tracks, (size_t)n_tracks, sizeof *tracks, by_path);
+        if (!song || song->size == rd32(t + 0x24)) continue;
+        wr32(t + 0x24, song->size);
+        wr32(t + 0x28, song->ms);
+        wr32(t + 0x38, song->kbps);
+        wr32(t + 0x3c, song->rate << 16);
+        if (th >= 0x130) wr32(t + 0x12c, song->size);
+        if (th >= 0x164 && song->cover) { t[0xa4] = 2; wr32(t + 0x160, 0); }
+        renewed++;
+    }
+    return renewed;
+}
+
 /* Merge player-downloaded tracks (outside iPod_Control/) into a valid native
  * iTunesDB and re-sign with hash58. Returns 1 if tracks were merged, 0 if the
  * DB was left untouched, -1 on fatal write/memory error. */
 static int merge_native_db(const char *disk, const char *guid_hex,
                            int first_root, int argc, char **argv, const char *views)
 {
-    char dbpath[1200], tmp[1300];
+    char dbpath[1200];
     snprintf(dbpath, sizeof dbpath, "%s/iPod_Control/iTunes/iTunesDB", disk);
     size_t db_n = 0;
     uint8_t *db = itunesdb_load(dbpath, &db_n);
@@ -1835,12 +2014,6 @@ static int merge_native_db(const char *disk, const char *guid_hex,
         const char *base = strrchr(argv[i], '/');
         uint32_t media = (base && !strcasecmp(base + 1, "Audiobooks")) ? MEDIA_AUDIOBOOK : MEDIA_MUSIC;
         walk(argv[i], media, 0);
-    }
-    if (n_tracks == 0) {
-        free(db);
-        free(tracks);
-        tracks = NULL;
-        return 0;
     }
 
     struct loc_list locs = { 0 };
@@ -1885,19 +2058,11 @@ static int merge_native_db(const char *disk, const char *guid_hex,
     }
     loc_list_free(&locs);
 
-    if (n_add == 0) {
-        free(add_idx);
-        free(new_ids);
-        free(db);
-        free(tracks);
-        tracks = NULL;
-        return 0;
-    }
-
     uint8_t guid[8];
     int have_guid = (guid_hex && guid_from_text(guid_hex, guid)) || read_device_guid(disk, guid);
     if (!have_guid) {
-        fprintf(stderr, "podium-library: no GUID; cannot re-sign merged native iTunesDB\n");
+        if (n_add) fprintf(stderr, "podium-library: no GUID; cannot re-sign merged native iTunesDB\n");
+        unfinished = 1;
         free(add_idx);
         free(new_ids);
         free(db);
@@ -1941,10 +2106,19 @@ static int merge_native_db(const char *disk, const char *guid_hex,
     wr32(db + sd1_off + 8, (uint32_t)new_sd1);
     wr32(db + 8, (uint32_t)new_db);
 
-    int r2 = merge_master_playlist(&db, &db_n, 2, new_ids, n_add, mac);
-    int r3 = merge_master_playlist(&db, &db_n, 3, new_ids, n_add, mac);
+    int r2 = n_add ? merge_master_playlist(&db, &db_n, 2, new_ids, n_add, mac) : 0;
+    int r3 = n_add ? merge_master_playlist(&db, &db_n, 3, new_ids, n_add, mac) : 0;
     free(add_idx);
     free(new_ids);
+    int renewed = r2 < 0 || r3 < 0 ? 0 : renew_records(disk, db, db_n);
+    int covers = r2 < 0 || r3 < 0 ? 0 : artwork_apply(disk, db, db_n, 0);
+    int lists = r2 < 0 || r3 < 0 ? 0 : playlists_apply(disk, &db, &db_n);
+    if (!n_add && !renewed && !covers && !lists) {                /* nothing changed: leave the file alone */
+        free(db);
+        free(tracks);
+        tracks = NULL;
+        return 0;
+    }
     if (r2 < 0 || r3 < 0 || !itunesdb_valid(db, db_n) || !hash58_sign(db, db_n, guid)) {
         fprintf(stderr, "podium-library: failed to merge into native iTunesDB\n");
         free(db);
@@ -1953,11 +2127,8 @@ static int merge_native_db(const char *disk, const char *guid_hex,
         return -1;
     }
 
-    snprintf(tmp, sizeof tmp, "%s.tmp", dbpath);
-    FILE *out = fopen(tmp, "wb");
-    if (!out || fwrite(db, 1, db_n, out) != db_n || fclose(out) != 0 || rename(tmp, dbpath) != 0) {
-        if (out) fclose(out);
-        unlink(tmp);
+    playcounts_follow(disk, db, db_n);
+    if (replace_file(written(dbpath, sizeof dbpath, disk, "iPod_Control/iTunes/iTunesDB"), db, db_n) != 0) {
         perror("podium-library: iTunesDB");
         free(db);
         free(tracks);
@@ -1973,7 +2144,7 @@ static int merge_native_db(const char *disk, const char *guid_hex,
     }
     free(tracks);
     tracks = NULL;
-    printf("podium-library: merged %d track(s) into native iTunesDB\n", n_add);
+    if (n_add) printf("podium-library: merged %d track(s) into native iTunesDB\n", n_add);
     return 1;
 }
 
@@ -2157,10 +2328,12 @@ static int materialize_from_vault(const char *disk, const char *rel,
                 (unsigned long long)(fsize <= UINT64_MAX - VAULT_SPACE_MARGIN
                                          ? fsize + VAULT_SPACE_MARGIN
                                          : UINT64_MAX));
+        unfinished = 1;
         return 0;
     }
     if (make_parent_dirs(work) != 0 || copy_file(orig, work) != 0) {
         fprintf(stderr, "podium-library: could not restore %s from vault; original kept\n", rel);
+        unfinished = 1;
         return -1;
     }
     return 1;
@@ -2191,6 +2364,8 @@ static void vault_scan_work(const char *disk, size_t dlen, const char *dir, int 
         if (strncasecmp(rel, "iPod_Control/", 13) == 0) continue;
         if (!loc_list_has(seen, rel))
             (void)loc_list_add(seen, rel);
+        /* An owner who opted out keeps the song only once, where it is indexed. */
+        if (!keep_yt_originals && !strncmp(rel, "Music/YTMusic/", 14)) continue;
         char orig[1200];
         if (snprintf(orig, sizeof orig, "%s/" VAULT_DIR "/%s", disk, rel) >= (int)sizeof orig)
             continue;
@@ -2198,11 +2373,17 @@ static void vault_scan_work(const char *disk, size_t dlen, const char *dir, int 
         if (stat(orig, &ost) != 0) {
             if (move_to_vault(p, orig) != 0) {
                 fprintf(stderr, "podium-library: could not vault %s\n", rel);
+                unfinished = 1;
                 continue;
             }
             if (materialize_from_vault(disk, rel, orig, p, (uint64_t)st.st_size) == 1)
                 (void)loc_list_add(active, rel);
         } else {
+            /* Another size: it was fetched again on the player, perhaps because
+             * the first one was damaged. That file is the original now. */
+            if (st.st_size != ost.st_size &&
+                (avail_bytes(disk) < (uint64_t)st.st_size + VAULT_SPACE_MARGIN || copy_file(p, orig) != 0))
+                unfinished = 1;
             if (!loc_list_has(active, rel))
                 (void)loc_list_add(active, rel);
         }
@@ -2234,6 +2415,10 @@ static void vault_scan_orig(const char *disk, const char *vault_root, const char
         if (!S_ISREG(st.st_mode) || st.st_size <= 0 || !supported(e->d_name)) continue;
         if (strncmp(orig, vault_root, vlen) != 0 || orig[vlen] != '/') continue;
         const char *rel = orig + vlen + 1;
+        if (!keep_yt_originals && !strncmp(rel, "Music/YTMusic/", 14)) {
+            if (unlink(orig) == 0) prune_empty_parents(orig, vault_root);
+            continue;
+        }
         if (loc_list_has(seen, rel)) continue;
         char work[1200];
         if (snprintf(work, sizeof work, "%s/%s", disk, rel) >= (int)sizeof work) continue;
@@ -2386,7 +2571,7 @@ static int prune_mhlp(uint8_t **pb, size_t *pn, uint32_t ds_type,
 static int prune_native_db(const char *disk, const char *guid_hex, const struct loc_list *deleted)
 {
     if (deleted->n == 0) return 0;
-    char dbpath[1200], tmp[1300];
+    char dbpath[1200];
     snprintf(dbpath, sizeof dbpath, "%s/iPod_Control/iTunes/iTunesDB", disk);
     size_t db_n = 0;
     uint8_t *db = itunesdb_load(dbpath, &db_n);
@@ -2484,11 +2669,8 @@ static int prune_native_db(const char *disk, const char *guid_hex, const struct 
     if (r2 < 0 || r3 < 0 || !itunesdb_valid(db, db_n) || !hash58_sign(db, db_n, guid)) {
         free(db); return -1;
     }
-    snprintf(tmp, sizeof tmp, "%s.tmp", dbpath);
-    FILE *out = fopen(tmp, "wb");
-    if (!out || fwrite(db, 1, db_n, out) != db_n || fclose(out) != 0 || rename(tmp, dbpath) != 0) {
-        if (out) fclose(out);
-        unlink(tmp);
+    playcounts_follow(disk, db, db_n);
+    if (replace_file(dbpath, db, db_n) != 0) {
         perror("podium-library: iTunesDB");
         free(db);
         return -1;
@@ -2498,9 +2680,166 @@ static int prune_native_db(const char *disk, const char *guid_hex, const struct 
     return 1;
 }
 
+/* The files a library is made from: its folders and the playlists. A synced
+ * library's own files are left out; its database tells when they change. */
+static uint64_t library_files(const char *disk, int native, int first_root, int argc, char **argv)
+{
+    char p[1100];
+    sig_hash = 1469598103934665603ull;
+    sig_mix("covers and playlists", 20);              /* what this version writes: a new one looks again */
+    sig_mix("yt originals", (uint64_t)keep_yt_originals);
+    for (int i = first_root; i < argc; i++)
+        if (!native || !strstr(argv[i], "/iPod_Control")) sig_walk(argv[i], 0);
+    snprintf(p, sizeof(p), "%s/Playlists", disk);
+    sig_walk(p, 0);
+    return sig_hash;
+}
+
+/* Those files and the database as it stands now, as text. */
+static void library_state(const char *disk, uint64_t files, char out[32])
+{
+    char p[1100];
+    struct stat st;
+    snprintf(p, sizeof(p), "%s/iPod_Control/iTunes/iTunesDB", disk);
+    sig_hash = files;
+    if (stat(p, &st) == 0) {
+        sig_mix(&st.st_size, sizeof(st.st_size));
+        sig_mix(&st.st_mtime, sizeof(st.st_mtime));
+    }
+    snprintf(out, 32, "%016llx", (unsigned long long)sig_hash);
+}
+
+/* Remember the state a complete run left, unless something still waits. */
+static void library_done(const char *sigpath, const char *disk, uint64_t files)
+{
+    char now[32];
+    FILE *s;
+    if (unfinished) { (void)unlink(sigpath); return; }
+    library_state(disk, files, now);
+    if ((s = fopen(sigpath, "w"))) { fprintf(s, "%s\n", now); fclose(s); }
+}
+
+/* In the player's own library the songs stand by path. One that is there
+ * already keeps its place and what is new comes after it: a running iPod knows
+ * its play counts, its On-The-Go lists and the song it plays by place. */
+static int by_place(const void *a, const void *b)
+{
+    const struct track *x = a, *y = b;
+    return x->place != y->place ? (x->place < y->place ? -1 : 1) : by_path(a, b);
+}
+
+static void keep_places(const char *disk)
+{
+    char path[1200], colon[1024], slash[1024];
+    struct loc_list was = { 0 };
+    size_t n = 0, dlen = strlen(disk);
+    while (dlen > 1 && disk[dlen - 1] == '/') dlen--;
+    snprintf(path, sizeof path, "%s/iPod_Control/iTunes/iTunesDB", disk);
+    uint8_t *old = itunesdb_load(path, &n);
+    struct place *places = old && itunesdb_valid(old, n) ? places_of(old, n, &was) : NULL;
+    for (int i = 0; places && i < n_tracks; i++) {
+        track_location(i, &tracks[i], disk, dlen, colon, sizeof colon, slash, sizeof slash);
+        struct place key = { colon, 0 }, *at = bsearch(&key, places, was.n, sizeof key, by_song);
+        tracks[i].place = at ? at->at : UINT32_MAX;
+    }
+    if (places) qsort(tracks, (size_t)n_tracks, sizeof *tracks, by_place);
+    free(places); free(old); loc_list_free(&was);
+}
+
+/* The files of a --beside run as one, which the iPod can read in pieces: 4096
+ * bytes of text with a line "PATH<tab>OFFSET<tab>BYTES" for each file, in the
+ * order in which it has to write them, then the files. Says "ok" and the file's
+ * name, or only "ok" when there is nothing to write. Returns the exit status. */
+static int pack(void)
+{
+    char path[1200], part[1200], head[4096] = "", block[65536];
+    size_t used = 0, got;
+    unsigned long at = sizeof head;
+    FILE *out, *in;
+
+    if (!n_made) { printf("ok\n"); return 0; }
+    /* The iPod puts them in place in this order, and finish_beside() counts on it:
+     * what the iPod counted goes after the library it belongs to. */
+    for (int i = 0; i < n_made - 1; i++)
+        if (!strcmp(made[i], PLAY_COUNTS)) {
+            memmove(made[i], made[i + 1], (size_t)(n_made - 1 - i) * sizeof made[0]);
+            strcpy(made[n_made - 1], PLAY_COUNTS);
+        }
+    snprintf(path, sizeof path, "%s/library", beside);
+    int ok = (out = fopen(path, "wb")) && fwrite(head, 1, sizeof head, out) == sizeof head;
+    for (int i = 0; ok && i < n_made; i++) {
+        unsigned long bytes = 0;
+        snprintf(part, sizeof part, "%s/%s", beside, strrchr(made[i], '/') + 1);
+        if (!(ok = (in = fopen(part, "rb")) != NULL)) break;
+        for (; ok && (got = fread(block, 1, sizeof block, in)) > 0; bytes += got) ok = fwrite(block, 1, got, out) == got;
+        ok = ok && !ferror(in);
+        fclose(in);
+        unlink(part);
+        used += (size_t)snprintf(head + used, sizeof head - used, "/%s\t%lu\t%lu\n", made[i], at, bytes);
+        at += bytes;
+    }
+    ok = ok && fseek(out, 0, SEEK_SET) == 0 && fwrite(head, 1, sizeof head, out) == sizeof head;
+    if (out && fclose(out) != 0) ok = 0;
+    if (!ok) { perror("podium-library: the new library"); return 1; }
+    printf("ok\t%s\n", path);
+    return 0;
+}
+
+/* 1 when the database at `path` is all there: its head tells how long it is. */
+static int whole_db(const char *path)
+{
+    uint8_t head[12];
+    struct stat st;
+    FILE *f = fopen(path, "rb");
+    int whole = f && fread(head, 1, sizeof head, f) == sizeof head && fstat(fileno(f), &st) == 0 &&
+                rd32(head + 8) == st.st_size;
+    if (f) fclose(f);
+    return whole;
+}
+
+/* An iPod puts the files of --beside in place itself: it writes each one as NAME.new,
+ * and when all are whole it takes them in turn, removes the old file and gives the new
+ * one its name. If it lost its power on the way, finish what it began. A computer may
+ * have written a library of its own since, so only a missing file is replaced. */
+static void finish_beside(const char *disk)
+{
+    static const char *const names[] = {
+        "iPod_Control/Artwork/ArtworkDB", "iPod_Control/iTunes/iTunesDB", PLAY_COUNTS
+    };
+    char to[1200], from[1210];
+    int go_on = 0;
+
+    for (int i = 0; i < 3; i++) {
+        snprintf(to, sizeof to, "%s/%s", disk, names[i]);
+        snprintf(from, sizeof from, "%s.new", to);
+        /* The play counts go with their library: it is moved now, or it was before. */
+        if (i < 2) go_on = access(from, F_OK) != 0 || (access(to, F_OK) != 0 && whole_db(from));
+        if (go_on) rename(from, to);        /* nothing happens when there is none */
+        else unlink(from);
+    }
+}
+
 /* Entry point: see the file comment for arguments and options. */
+static void on_term(int sig) { (void)sig; hurry = 1; }
+
 int main(int argc, char **argv)
 {
+    signal(SIGTERM, on_term);
+    /* A successful scan can preserve a native DB unchanged or vault a track
+     * until space returns. Only acknowledge deliveries actually indexed. */
+    if (argc == 4 && !strcmp(argv[1], "--contains")) {
+        size_t n = 0, end;
+        uint32_t count, tid;
+        uint64_t dbid;
+        struct loc_list paths = { 0 };
+        uint8_t *db = itunesdb_load(argv[2], &n);
+        int found = db && itunesdb_valid(db, n) &&
+            scan_mhlt(db, n, &paths, &count, &tid, &dbid, &end) == 1 &&
+            loc_list_has(&paths, argv[3]);
+        loc_list_free(&paths);
+        free(db);
+        return !found;
+    }
     int force = 0, i = 1;
     const char *views = NULL, *drop = NULL, *state = NULL, *name_disk = NULL, *name_set = NULL,
                *name_guid = NULL, *repair_disk = NULL;
@@ -2508,6 +2847,8 @@ int main(int argc, char **argv)
         if (!strcmp(argv[i], "--force")) force = 1;
         else if (!strcmp(argv[i], "--views") && i + 1 < argc) views = argv[++i];
         else if (!strcmp(argv[i], "--ingest") && i + 1 < argc) drop = argv[++i];
+        else if (!strcmp(argv[i], "--beside") && i + 1 < argc) beside = argv[++i];
+        else if (!strcmp(argv[i], "--no-yt-originals")) keep_yt_originals = 0;
         /* Accepted by the service's callers. The scan is in place by design,
          * and the manifest's .sig file is the only state needed. */
         else if (!strcmp(argv[i], "--in-place")) continue;
@@ -2521,6 +2862,7 @@ int main(int argc, char **argv)
         else { fprintf(stderr, "podium-library: unknown option %s\n", argv[i]); return 2; }
     }
     (void)state;
+    if (beside) signal(SIGTERM, SIG_DFL);           /* nothing on the drive to finish first */
     if (repair_disk) {
         int r = itunesdb_repair(repair_disk, name_guid);
         if (r > 0) {
@@ -2562,6 +2904,8 @@ int main(int argc, char **argv)
     int first_root = i + 2;
     char sigpath[1100], old[32] = { 0 }, now[32];
 
+    if (!beside) finish_beside(disk);
+
     /* Drops join the library before anything is read, so this run already
      * lists them. */
     if (drop) {
@@ -2570,16 +2914,35 @@ int main(int argc, char **argv)
         else if (moved) printf("podium-library: %d files added from %s\n", moved, drop);
     }
 
+    int native = !force && native_db(disk);
+    uint64_t files = library_files(disk, native, first_root, argc, argv);
+    library_state(disk, files, now);
+    snprintf(sigpath, sizeof(sigpath), "%s.sig", manifest);
+    FILE *s = fopen(sigpath, "r");
+    if (s) { if (!fgets(old, sizeof(old), s)) old[0] = 0; fclose(s); }
+    old[strcspn(old, "\n")] = 0;
+    /* A requested view that is not there yet needs the tracks, so it forces a
+     * run; an existing one is still valid for the same library. */
+    int views_missing = views && access(views, F_OK) != 0;
+    if (!force && !views_missing && !strcmp(old, now) && (native || access(manifest, R_OK) == 0)) {
+        printf("podium-library: unchanged (%s)\n", now);
+        return 0;
+    }
+
     /* Move new player-local files into the hidden vault, restore missing
      * working copies after a computer sync, or delete originals when the owner
      * deleted a working copy without a sync. */
     struct vault_stamp vprev = { 0 };
     struct loc_list vactive = { 0 }, vdeleted = { 0 };
-    sync_vault(disk, first_root, argc, argv, &vprev, &vactive, &vdeleted);
-    int use_vault = vprev.has_stamp || vactive.n > 0 || vdeleted.n > 0 || vault_dir_exists(disk);
+    int use_vault = 0;
+    if (!beside) {
+        sync_vault(disk, first_root, argc, argv, &vprev, &vactive, &vdeleted);
+        use_vault = vprev.has_stamp || vactive.n > 0 || vdeleted.n > 0 || vault_dir_exists(disk);
+        files = library_files(disk, native, first_root, argc, argv);    /* the vault may have moved some */
+    }
 
-    if (!force && native_db(disk)) {
-        int pruned = prune_native_db(disk, name_guid, &vdeleted);
+    if (native) {
+        int pruned = beside ? 0 : prune_native_db(disk, name_guid, &vdeleted);
         if (pruned < 0) {
             loc_list_free(&vprev.active); loc_list_free(&vactive); loc_list_free(&vdeleted);
             return 1;
@@ -2593,26 +2956,9 @@ int main(int argc, char **argv)
             (void)stamp_save(disk, &vactive);
         if (pruned == 0 && merged == 0)
             printf("podium-library: preserved native iTunesDB (version >= 0x30)\n");
+        library_done(sigpath, disk, files);
         loc_list_free(&vprev.active); loc_list_free(&vactive); loc_list_free(&vdeleted);
-        return 0;
-    }
-
-    for (i = first_root; i < argc; i++) sig_walk(argv[i], 0);
-    sig_mix(argv[0], 1);                              /* format version marker */
-    snprintf(now, sizeof(now), "%016llx", (unsigned long long)sig_hash);
-    snprintf(sigpath, sizeof(sigpath), "%s.sig", manifest);
-    FILE *s = fopen(sigpath, "r");
-    if (s) { if (!fgets(old, sizeof(old), s)) old[0] = 0; fclose(s); }
-    old[strcspn(old, "\n")] = 0;
-    /* A requested view that is not there yet needs the tracks, so it forces a
-     * rebuild; an existing one is still valid for the same library. */
-    int views_missing = views && access(views, F_OK) != 0;
-    if (!force && !views_missing && !strcmp(old, now) && access(manifest, R_OK) == 0) {
-        if (use_vault)
-            (void)stamp_save(disk, &vactive);
-        loc_list_free(&vprev.active); loc_list_free(&vactive); loc_list_free(&vdeleted);
-        printf("podium-library: unchanged (%s)\n", now);
-        return 0;
+        return beside ? pack() : 0;
     }
 
     tracks = calloc(MAX_TRACKS, sizeof(*tracks));
@@ -2628,6 +2974,7 @@ int main(int argc, char **argv)
         walk(argv[i], media, 0);
     }
     qsort(tracks, (size_t)n_tracks, sizeof(*tracks), by_path);
+    keep_places(disk);
     if (write_outputs(disk, manifest, name_guid)) {
         loc_list_free(&vprev.active); loc_list_free(&vactive); loc_list_free(&vdeleted);
         return 1;
@@ -2643,7 +2990,7 @@ int main(int argc, char **argv)
         }
         printf("podium-library: %d links under %s\n", made, views);
     }
-    if ((s = fopen(sigpath, "w"))) { fprintf(s, "%s\n", now); fclose(s); }
+    library_done(sigpath, disk, files);
     printf("podium-library: %d tracks\n", n_tracks);
-    return 0;
+    return beside ? pack() : 0;
 }

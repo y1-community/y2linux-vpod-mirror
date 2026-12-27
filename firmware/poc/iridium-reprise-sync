@@ -61,9 +61,34 @@ if pidof runner-y2 >/dev/null 2>&1 || pidof podium-emulator >/dev/null 2>&1; the
 fi
 printf '@progress 0 Checking RepriseOS extensions\n'
 MNT=$(mktemp -d /tmp/reprise-sync.XXXXXX) || exit 1
-why=$("$VPOD" mount "$MNT" rw 2>&1 >/dev/null) || { echo "error: ${why:-Your vPod is busy. Try again.}" >&2; exit 1; }
+# A guest that has just stopped can still hold the volume for a few seconds.
+# At conduit start there is no user to press Try again, so wait for it here.
+tries=0
+while :; do
+    why=$("$VPOD" mount "$MNT" rw 2>&1 >/dev/null) && break
+    case "$why" in
+        *busy*|*using*|*"Try again"*)
+            tries=$((tries + 1))
+            if [ "$tries" -lt 20 ]; then sleep 1; continue; fi
+            ;;
+    esac
+    echo "error: ${why:-Your iPod is busy. Try again.}" >&2
+    exit 1
+done
 R="$MNT/Reprise/Extensions"
 mkdir -p "$R" || { echo "error: the guest volume has no Reprise folder" >&2; exit 1; }
+
+# Lock Screen 1.2.0 belonged to the set until 2026-12-23. It is another author's
+# extension that covers the iPod's own Screen Lock, and leaving it crashed the iPod
+# software. A card that still holds the set's copy loses it once; the mark on the
+# card keeps one that the owner installs later from Get More...
+LOCK_SCREEN=b08c7340e6669d1044f4c098db6832132376196a7726f49a81c3aac64b8d5b26
+if [ ! -e "$R.removed/set-without-lock-screen" ] && mkdir -p "$R.removed"; then
+    if [ "$(sha256sum "$R/lock-screen.rvx" 2>/dev/null | cut -d' ' -f1)" != "$LOCK_SCREEN" ] ||
+        { mv -f "$R/lock-screen.rvx" "$R.removed/" && echo "removed: Lock Screen is no longer part of the set"; }; then
+        : > "$R.removed/set-without-lock-screen"
+    fi
+fi
 
 n=0
 need=0
@@ -81,6 +106,11 @@ done
 [ "$n" -gt 0 ] || { echo "error: the seed has no .rvx files" >&2; exit 1; }
 [ -e "$R/$EXCLUDE" ] && need=1
 install_body || exit 1
+
+# A game installed by an older version, or copied over from a computer, can carry
+# a manifest the iPod software cannot read: "This game cannot be launched." Mend
+# those on every start, because this is the one mount every RepriseOS start has.
+[ -x /usr/bin/iridium-install ] && /usr/bin/iridium-install --fix-games "$MNT" >/dev/null 2>&1
 
 # Extras > Extensions lists installed.txt from its own data folder. The guest
 # makes that folder only when the extension first saves something (rig
@@ -112,8 +142,18 @@ write_manager_list() {
     rm -f "$list" "$D/installed.txt.new"
 }
 
+# While RepriseOS runs nobody else may mount its volume, so Quick Menu > Extras
+# and Get More... read what is installed from a file. Write it from this mount: a
+# fresh boot or a reset card then shows what is really there.
+INSTALL=${IRIDIUM_INSTALL:-/usr/bin/iridium-install}
+write_install_state() {
+    [ ! -x "$INSTALL" ] || "$INSTALL" --note-installed "$MNT" >/dev/null 2>&1
+    return 0
+}
+
 if [ "$need" -eq 0 ]; then
     write_manager_list
+    write_install_state
     printf '@progress 100 Extensions already up to date\n'
     echo "ok: $n seeded extensions match the volume"
     exit 0
@@ -149,6 +189,7 @@ mv "$R" "$MNT/Reprise/Extensions.old" || { echo "error: cannot move the old set"
 mv "$STAGE" "$R" || { echo "error: cannot switch to the new set" >&2; exit 1; }
 
 write_manager_list
+write_install_state
 if [ "$n" = 1 ]; then installed="1 extension installed"; else installed="$n extensions installed"; fi
 [ -d "$D" ] && printf '%s\n%s\n' "$installed" "Start the Classic guest" > "$D/result.txt"
 sync

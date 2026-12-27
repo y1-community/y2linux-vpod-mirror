@@ -7,20 +7,26 @@
 #ifndef YTM_STATE_H
 #define YTM_STATE_H
 
+/* Where downloaded songs lie on the iPod's drive, as Iridium and Rockbox know it. */
+#define SONGS "/Music/YTMusic/"
+
 #include <stdint.h>
 
-#define YTM_MAX_SONGS 50
+#define YTM_MAX_SONGS 50  /* in one answer; a longer list comes in parts */
+#define YTM_MORE_BLOCKS 39 /* so 2000 songs are the most that a page shows */
 #define YTM_MAX_PLAYLISTS 40
 
 struct ytm_song {
     char id[16];
     char title[96];
     char artist[64];
+    int seconds; /* -1 when YouTube does not say */
+    uint8_t here; /* on the iPod, since the list it is in was opened */
 };
 
 struct ytm_playlist {
     char id[48];
-    char name[80];
+    char name[160];
     char songs[16]; /* "49 videos", or "" when YouTube does not say */
 };
 
@@ -32,6 +38,8 @@ struct ytm {
     uint32_t wait_ms;   /* how long Google wants to be left alone between two looks */
     uint32_t song_count, playlist_count;
     struct ytm_song songs[YTM_MAX_SONGS];
+    /* Room for those after them, YTM_MAX_SONGS in each; NULL where there is none yet. */
+    struct ytm_song *more[YTM_MORE_BLOCKS];
     struct ytm_playlist playlists[YTM_MAX_PLAYLISTS];
 };
 
@@ -45,9 +53,27 @@ int ytm_read_code(struct ytm *m, const char *reply);
  * (radio_error_detail says why). */
 int ytm_read_poll(struct ytm *m, const char *reply);
 
+/* One song's line in the answer to a search or a playlist; 0 when it is
+ * another line. */
+int ytm_read_song(struct ytm_song *song, const char *line);
+
 /* The answers to a search or a playlist, and to the list of playlists. */
 void ytm_read_songs(struct ytm *m, const char *reply);
 void ytm_read_playlists(struct ytm *m, const char *reply);
+
+/* Song `index` of the list, or the room for it; NULL when there is no room. */
+struct ytm_song *ytm_song_at(struct ytm *m, uint32_t index);
+
+/* The next part of a list: add its songs, as far as there is room. Returns how many
+ * came. None is the end of the list, and so is a part that begins as the list does:
+ * an older Iridium always answers with the first part. */
+uint32_t ytm_read_more(struct ytm *m, const char *reply);
+
+/* The song `id` is on the iPod now: tick it where it is listed. */
+void ytm_song_here(struct ytm *m, const char *id);
+
+/* How many songs "1,204 songs" says; 0 when it says nothing. */
+uint32_t ytm_count(const char *songs);
 
 /* The request that downloads `song`. The host needs the names for the file and
  * its tags; it knows the album and the cover from the list it gave. */

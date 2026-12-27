@@ -73,11 +73,21 @@ start)
             first=; [ -f /data/podium/.seed-stamp ] || first=1
             old=/data/podium/.seed-sums; [ -f "$old" ] || old=/dev/null
             kept=0
+            # A Rockbox build is one piece: its codecs only work with its own
+            # firmware. After an update on the player, some files of the
+            # internal copy are the update's and some are still the package's;
+            # replacing only the latter would mix two builds, which skips every
+            # song. The copy is always replaced whole. The owner's settings are
+            # on the card, where iridium-rbensure keeps them.
+            for d in "$SEED"/podium/disk/.rockbox*; do
+                [ ! -s "$d/rockbox.ipod" ] || rm -rf "/data/podium/disk/${d##*/}"
+            done
             while read -r sum rel; do
                 dst=/data/podium/$rel
                 was=$(awk -v r="$rel" '$2 == r { print $1; exit }' "$old")
                 case $rel in
                 flags/*) [ -n "$first" ] || continue ;;
+                disk/.rockbox*) was= ;;
                 esac
                 if [ -e "$dst" ]; then
                     if [ -n "$was" ]; then
@@ -134,6 +144,12 @@ start)
     elif [ -x "$REPAIR" ] && [ -f /data/iridium/overlay/MANIFEST ]; then
         "$REPAIR" check --quiet || "$REPAIR" repair >/dev/null 2>&1 || :
     fi
+
+    # Linux payloads carried by RepriseOS extensions (programs, scripts and
+    # helpers such as YouTube Music's) are kept under /data/iridium/extensions.
+    # Put them back if a rootfs update replaced them; this is idempotent.
+    [ -x /usr/bin/iridium-install ] &&
+        /usr/bin/iridium-install --restore-linux >>/data/podium/logs/extension-parts.log 2>&1 || :
 
     # The MTP responder creates the shared USB gadget asynchronously. S20 can
     # run before its ECM interface exists, which leaves usb0 down and makes

@@ -31,6 +31,10 @@ void video_stop(void);
 void video_pause(int on);
 int video_paused(void);
 
+/* Jump the playing film to an absolute position in milliseconds. Restarts
+ * the host decoder at the target and preserves pause state. 0 on success. */
+int video_seek(int ms);
+
 /* 1 while the decoder owns the panel; the guest's own presents are then
  * not shown, as the chip's video overlay would cover them. */
 int video_active(void);
@@ -59,6 +63,16 @@ void video_set_host_hook(void (*hook)(int active));
  * decoder promptly on plane loss or when a stale plane has no host frame,
  * follows the guest's pause, then polls it. Called from housekeeping. */
 void video_classic_tick(int plane_active, int plane_valid, uint64_t dsp_jobs);
+
+/* Tell the video service which AAC access unit the guest's DSP just decoded.
+ * The service matches it against the file's audio sample table to learn the
+ * guest's playback position; it then starts/seeks the host decoder to match
+ * and paces frames from that clock. Without an index this is a no-op. */
+void video_note_aac(const uint8_t *data, uint32_t len);
+
+/* The Classic guest triggered the VPU-B H.264 decoder: the movie player is
+ * open, so the parsed movie audio rate may now own the I2S clock. */
+void video_note_vpu(void);
 
 unsigned video_frames(void);        /* frames put on the panel */
 int video_audio_rate(void);         /* the movie's audio rate in Hz, 0 when idle */

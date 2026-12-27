@@ -50,20 +50,40 @@ OS-side addresses in `docs/CLASSIC-HOOK-MAP.md` hold for both.
 ## Extensions
 
 From 0.5.5 a release ships no extensions; they are published one by one in
-the RepriseOS extension catalog (revision 17 here). The 0.5.5 core loads a
+the RepriseOS extension catalog (revision 17 here), at
+`https://raw.githubusercontent.com/RepriseOS/extensions/catalog/catalog-v2.json`.
+That is the same file the RepriseOS Installer desktop app reads. Homebrew apps
+and games use `https://raw.githubusercontent.com/RepriseOS/homebrew/catalog/catalog-v1.json`,
+also the same file the desktop app reads. The 0.5.5 core loads a
 package built with SDK 2.12 or later for firmware `0x660eb6ff`, so the older
 SDK 2.6 set no longer loads. `extensions/` holds:
 
 - the **release defaults** from the release's extension policy
   (album-artists, appearance, clicker-modes, equalizer, eu-volume-limit,
   file-info, homebrew, iap-auth-bypass), plus `dsp` (equalizer needs it),
-  `lock-screen`, `playback-queue` and `usb-debug`, each the catalog's stable
-  package (digests and tags in `REPRISE-VERSION`);
-- **our own** `wifi`, `bluetooth`, `voice-memos`, `youtube-music`,
+  `folder-sync`, `playback-queue` and `usb-debug`, each the catalog's stable
+  package (digests and tags in `REPRISE-VERSION`). `lock-screen` is not in the
+  set: the iPod's own Extras > Screen Lock does that job, and an owner who wants
+  the extension installs it from Get More...;
+- **our own** `wifi`, `bluetooth`, `voice-memos`, `youtube-music`, `credits`,
   `reprise-update` (Settings → Update RepriseOS, which asks the Iridium menu to
-  fetch a newer release; see `docs/CLASSIC-REPRISE.md`) and
+  fetch a newer release; see `docs/CLASSIC-REPRISE.md`), `power-off`
+  (Settings → Power Off: the guest shows Powering Off, then the host stops
+  the iPod, unmounts, and turns the Y2 off) and
   `extension-manager`, built from this project's sources (`firmware/rvx/`
   and `repriseOS-extensions/extensions/`) against the release's RVX SDK.
+  Our own extensions are not in the RepriseOS catalog.
+
+On the player, `iridium-install` and `iridium-extension-catalog` read the same
+RepriseOS catalog URLs as the desktop app. Click-wheel game zips come from
+`games/clickwheel-games` in `ryan-specter/y2linux-vpod`, with
+`y1-community/y2linux-vpod` as the fallback. Our own packages are in
+`repriseOS-extensions/packages/` in the same repositories and are merged over
+the official catalog; every first-install image also embeds them at
+`/data/podium/own-extensions/`. Those packages can carry a Linux payload (a
+tar.gz of rootfs files, for example YouTube Music's helpers) and our Rockbox
+add-ons for every `.rockbox*` fork. **Get More > Update Extensions** updates
+all installed extensions and Rockbox add-ons. See `docs/EXTENSIONS.md`.
 
 The other catalog extensions are not seeded: they have not been run on the
 vPod, and on 2026-12-14 an older `surround` crashed the guest at start.

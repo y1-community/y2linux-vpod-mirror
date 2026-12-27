@@ -35,6 +35,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <glob.h>
 #include <linux/fb.h>
 #include <linux/input.h>
 #include <math.h>
@@ -65,6 +66,7 @@
 #include "iridium-sky.h"
 #include "iridium-net.h"
 #include "iridium-brightness.h"
+#include "iridium-power.h"
 #include "iridium-click.h"
 #include "iridium-inputs.h"
 #include "iridium-wheel-pad.h"
@@ -649,6 +651,7 @@ struct runtime {
     int visible_frames;      /* consecutive frames with content */
     time_t first_frame_at;   /* when the guest first presented anything */
     long long last_frame_ms; /* monotonic time of the last frame read */
+    int unanswered;          /* Menu and centre presses since the last frame */
     long long last_input_ms; /* monotonic time of the last key sent to the guest;
                               * the wedge guard compares it with last_frame_ms to
                               * find a guest whose UI stopped answering (0 = none) */
@@ -1199,6 +1202,28 @@ static void presenter_quiesce(void)
     pthread_mutex_unlock(&g_pres.lock);
 }
 
+/* The newest picture the iPod drew while its light was off. An iPod's screen can
+ * be read without its light, so the lock screen's clock is drawn just then, and
+ * it has to be there when the light comes back. */
+static struct {
+    uint16_t *rgb;
+    struct panel *panel;
+    struct surface *surface;
+    int waits;
+} dark_frame;
+
+/* Put the picture drawn in the dark on the panel. backlight_write() calls this
+ * before it switches the light on. */
+static void dark_frame_show(void)
+{
+    if (!dark_frame.waits)
+        return;
+    dark_frame.waits = 0;
+    presenter_quiesce();
+    expand_565_to_xrgb(dark_frame.surface->source, dark_frame.rgb, SOURCE_WIDTH * SOURCE_HEIGHT);
+    panel_present_guest(dark_frame.panel, dark_frame.surface, dark_frame.rgb);
+}
+
 static void presenter_stop(void)
 {
     if (!g_pres.active)
@@ -1291,6 +1316,7 @@ static int splash_backdrop(void)
  * Catmull-Rom/0.3 sharpening and contrast as guest frames. */
 static void panel_present_ui(struct panel *panel)
 {
+    dark_frame.waits = 0;               /* this page has the screen now */
     ir_prepare_surface(&ui_surface);
     panel_present_surface(panel, &ui_surface);
 }
@@ -1435,7 +1461,7 @@ static int start_setup(const char *why)
 #define FRAMEOUT_EVENT_CLICK 1       /* the guest pulsed its piezo */
 #define FRAMEOUT_EVENT_VOLUME 2      /* value: left | right << 16, attenuation in cB */
 #define FRAMEOUT_EVENT_BACKLIGHT 3   /* value: 0 = dark, 1-32 = brightness */
-#define FRAMEOUT_EVENT_RADIO 4       /* value: the radio menu page (0 top, 1 Bluetooth, 2 Wi-Fi) */
+#define FRAMEOUT_EVENT_RADIO 4       /* value: the radio menu page (0 top, 1 Bluetooth, 2 Wi-Fi, 3 Wi-Fi setup, 4 Audio Output, 5 YouTube Music) */
 #define FRAMEOUT_EVENT_AUDIO_RATE 5  /* value: I2S sample rate in Hz */
 #define FRAMEOUT_EVENT_GAME 6        /* value: 0; the guest asked Iridium to install the requested games */
 
@@ -1456,7 +1482,7 @@ static struct {
 } radio;
 
 /* The Game Installer extension asks the front end to stop the guest, run
- * iridium-games --process, then start the guest again. */
+ * iridium-install --apply, then start the guest again. */
 static struct {
     int requested;
     int asked_wifi;     /* the Wi-Fi page was opened for this request */
@@ -1497,6 +1523,9 @@ static struct {
  * as well so the guest does not see a key-up without a key-down. */
 static int swallow_wake_release;
 static unsigned swallow_wake_code;
+/* Last Power press, for ignoring light-off events that follow a lock or wake
+ * press too closely to be the guest's own backlight timeout. */
+static long long hal_last_power_ms = -1000000;
 
 /* The ALSA PCM the sink plays to now (audio_route_apply keeps it current).
  * A BlueALSA route plays through a separate PCM, so the guest's volume has to
@@ -1578,10 +1607,13 @@ static long long hal_wake_ms(void)
 }
 
 /* Write a backlight level (0 = off, 1-32) to the panel. The guest owns the
- * brightness: the host mirrors its level directly, with no host scaling. */
+ * brightness: the host mirrors its level directly, with no host scaling. What the
+ * guest drew in the dark is put up first, so no older picture is ever lit. */
 static void backlight_write(unsigned level)
 {
     static unsigned shown = ~0u;
+    if (level > 0)
+        dark_frame_show();
     int fd = open(BACKLIGHT_PATH, O_WRONLY | O_CLOEXEC);
     if (level > 32) level = 32;
     if (fd >= 0) {
@@ -1808,6 +1840,13 @@ static void hal_poll(struct runtime *runtime)
 {
     amixer_pump();
     hal_send_route(runtime);
+    /* A guest brightness change that stayed put is the owner's choice: store
+     * it so the Iridium menus and the desktop inherit the guest's level. */
+    if (hal.bl_cand && hal.guest_lit && hal.guest_lit_at_ms &&
+        now_ms() - hal.bl_cand_ms >= BL_SETTLE_MS) {
+        ir_pwr_save_level(hal.bl_cand);
+        hal.bl_cand = 0;
+    }
     int guest_held = guest_hold_read();
     if (guest_held >= 0 && guest_held != hal.held) {
         hal.held = guest_held;
@@ -1856,6 +1895,14 @@ static void hal_poll(struct runtime *runtime)
     if (!hal.dark && !hal.wake_until_ms && !keep_awake_forced() &&
         guest_screen_off() && hal.guest_lit_at_ms &&
         now_ms() - hal.guest_lit_at_ms >= GUEST_POWER_GRACE_MS) {
+        if (!hal.held && now_ms() - hal_last_power_ms >= 1000) {
+            long long dur = now_ms() - hal.guest_lit_at_ms;
+            if (dur >= 2000 && dur <= 30000) {
+                hal.guest_timeout_ms = dur;
+                ir_pwr_save_timeout_ms(dur);
+            }
+        }
+        hal.bl_cand = 0;
         hal.dark = 1;
         backlight_write(0);
         logline("screen: guest display off");
@@ -1999,7 +2046,7 @@ static void hal_event(uint16_t kind, uint32_t value)
                 }
             } else {
                 warned = 0;
-                radio.requested = (int)(value > 2 ? 0 : value) + 1;
+                radio.requested = (int)(value > 5 ? 0 : value) + 1;
             }
         }
     } else if (kind == FRAMEOUT_EVENT_BACKLIGHT) {
@@ -2046,11 +2093,16 @@ static void hal_event(uint16_t kind, uint32_t value)
          * not held back behind a settle delay. */
         if (level == 0 || hal.dark) {
             if (level == 0 && !hal.held && !was_dark &&
-                hal.guest_level > 0 && hal.guest_lit_at_ms) {
+                hal.guest_level > 0 && hal.guest_lit_at_ms &&
+                now_ms() - hal_last_power_ms >= 1000) {
                 long long dur = now_ms() - hal.guest_lit_at_ms;
-                if (dur >= 2000 && dur <= 30000)
+                if (dur >= 2000 && dur <= 30000) {
                     hal.guest_timeout_ms = dur;
+                    ir_pwr_save_timeout_ms(dur);
+                }
             }
+            if (level == 0)
+                hal.bl_cand = 0;
             hal.guest_level = level;
             if (!hal.dark) {
                 backlight_write(0);
@@ -2064,6 +2116,8 @@ static void hal_event(uint16_t kind, uint32_t value)
             hal.guest_lit_at_ms = now_ms();
         hal.last_level = level;
         hal.guest_level = level;
+        hal.bl_cand = level;
+        hal.bl_cand_ms = now_ms();
         backlight_write(level);
     }
 }
@@ -2136,14 +2190,17 @@ static char hal_power_pressed(void)
 /* A new guest is starting: the switch starts off on both sides. */
 static char hal_hold_reset(void)
 {
+    int saved_timeout = ir_pwr_stored_timeout_ms();
+    unsigned saved_level = ir_pwr_host_level();
     hal.held = 0;
     guest_hold_write(0);
     iridium_overlay_chord_reset(&radio.chord);
     hal.dark = 0;
     hal.guest_lit = 0;
     hal.guest_lit_at_ms = 0;
-    hal.guest_timeout_ms = 0;
-    hal.last_level = 32;
+    hal.guest_timeout_ms = saved_timeout > 0 ? saved_timeout : 0;
+    hal.last_level = saved_level;
+    hal.bl_cand = 0;
     hal.wake_pending = 0;
     hal.wake_until_ms = 0;
     guest_power_reset();             /* the previous guest's screen-off is stale */
@@ -2314,12 +2371,26 @@ static int hal_panel_dark(void)
     return hal.dark;
 }
 
+/* Publish the headphone jack for the FM tools and menus: the 3.5 mm plug is
+ * also the FM antenna, so the radio is offered only while it is in. */
+#define HEADPHONES_FILE "/run/podium/headphones"
+static void headphones_publish(void)
+{
+    mkdir("/run/podium", 0755);
+    FILE *f = fopen(HEADPHONES_FILE, "w");
+    if (!f)
+        return;
+    fprintf(f, "%d\n", hal.headphones ? 1 : 0);
+    fclose(f);
+}
+
 /* Record the headphone jack state; the change is applied by hal_poll(). */
 static void hal_set_headphones(int inserted)
 {
     if (inserted != hal.headphones) {
         hal.headphones = inserted;
         hal.route_dirty = 1;
+        headphones_publish();
     }
 }
 
@@ -2381,8 +2452,12 @@ static void runner_key(struct runtime *runtime, char key)
         return;
     if (write(runtime->in_fd, &key, 1) != 1)
         logline("input: guest pipe write failed: %s", strerror(errno));
-    else if (!g_key_synthetic && wedge_key_expects_frame((unsigned char)key))
+    else if (!g_key_synthetic && wedge_key_expects_frame((unsigned char)key)) {
+        if (runtime->last_frame_ms >= runtime->last_input_ms)
+            runtime->unanswered = 0;
+        runtime->unanswered++;
         runtime->last_input_ms = now_ms();
+    }
 }
 
 /* When a person last pressed a key or turned the wheel (time(NULL) seconds,
@@ -2720,6 +2795,7 @@ static void handle_event(struct runtime *runtime, const struct input_event *even
      * as the guest has drawn a visible frame. */
     if (event->code == KEY_POWER) {
         if (event->value == 1) {
+            hal_last_power_ms = now_ms();
             if (hal.dark) {
                 /* Dark screen: Power only wakes. A locked guest stays locked
                  * and gets no input; the next press (now lit) unlocks it. An
@@ -3094,7 +3170,15 @@ static int platform_battery(int *percent, char *state)
             *state = 'u';
         else if (cable == 1 && *state == 'u')
             *state = 'r';
-        if (cable == 1 && ir_osos_charged())
+        /* Kernel finish can touch /run/podium/charged before the gauge reads
+         * Full; do not force Charged over an active Charging JSON sample. */
+        if (cable == 1 && *state != 'c' && ir_osos_charged() &&
+            (strstr(battery, "\"full_latched\":true") ||
+             strstr(battery, "\"status\":\"Full\"") || *percent >= 95))
+            *state = 'f';
+        /* A full pack that has stopped taking charge still reports Not
+         * charging; the guest Charged icon needs state 'f' / BAT_FULL. */
+        if (cable == 1 && *percent >= 100 && *state == 'r')
             *state = 'f';
     }
     return 0;
@@ -3217,6 +3301,8 @@ static void battery_poll(struct runtime *runtime, int *last_percent,
                     state = 'r';
             }
         }
+        if (platform_cable_state() == 1 && percent >= 100 && state == 'r')
+            state = 'f';
         break;
     }
     closedir(dir);
@@ -3409,13 +3495,21 @@ static int fifo_message(struct panel *panel, struct surface *surface,
             return 1;
         }
     }
-    if (hal_panel_dark()) {     /* the backlight is off: skip the scaling work */
-        g_frames_dropped++; g_drop_why = "dark";
+    /* Accepted for the panel: the branches below either present it now or
+     * hand it on, so the boot screen is done. */
+    runtime->visible_seen = 1;
+    if (hal_panel_dark()) {     /* keep the newest one, but scale none */
+        uint16_t *older = dark_frame.rgb;
+        if (dark_frame.waits) {
+            g_frames_dropped++; g_drop_why = "dark";
+        }
+        dark_frame.rgb = rgb;
+        dark_frame.panel = panel;
+        dark_frame.surface = surface;
+        dark_frame.waits = 1;
+        rgb = older;            /* a missing buffer is made for the next picture */
         return 1;
     }
-    /* Accepted for the panel: the branches below either present it now or
-     * hand it to the presenter/radio, so the boot screen is done. */
-    runtime->visible_seen = 1;
     if (radio.pid > 0) {        /* the menu owns the panel; keep latest source for restore on close */
         g_frames_dropped++; g_drop_why = "radio";
         expand_565_to_xrgb(surface->source, rgb, SOURCE_WIDTH * SOURCE_HEIGHT);
@@ -4101,6 +4195,7 @@ static int classic_view_map_writable(const char *path)
  * the largest extent in the view map; its store LBA is in 512-byte sectors.
  * A missing mount is not fatal: audio still works from the internal view. */
 #define CLASSIC_MEDIA_MOUNT "/mnt/ipod"
+static void classic_media_prewarm(const char *root);
 static int classic_media_mounted(void)
 {
     FILE *f = fopen("/proc/mounts", "re");
@@ -4117,6 +4212,24 @@ static int classic_media_mounted(void)
     }
     fclose(f);
     return found;
+}
+
+/* Close the film folder of a guest that has ended. Left open it counts as an
+ * owner of the card: Linux could write nothing to it, and the next guest was
+ * refused with "Your card is in use" (Y2, 2026-12-26). The film helper may
+ * need a moment to close its file; after one second the folder goes anyway,
+ * because it is read-only and nobody opens it again. */
+static void classic_media_close(void)
+{
+    for (int i = 0; classic_media_mounted(); i++) {
+        if (umount2(CLASSIC_MEDIA_MOUNT, i < 20 ? 0 : MNT_DETACH) == 0)
+            continue;                   /* there may be one below it */
+        if (errno != EBUSY || i >= 20) {
+            logline("classic: could not close %s: %s", CLASSIC_MEDIA_MOUNT, strerror(errno));
+            return;
+        }
+        usleep(50000);
+    }
 }
 
 static void classic_media_mount(const char *ext)
@@ -4173,10 +4286,124 @@ static void classic_media_mount(const char *ext)
         if (WIFEXITED(status) && WEXITSTATUS(status) == 0 && classic_media_mounted()) {
             logline("classic: mounted %s at %s read-only (%s, offset %s)",
                     best, CLASSIC_MEDIA_MOUNT, fstypes[i], offset);
+            classic_media_prewarm(CLASSIC_MEDIA_MOUNT);
             return;
         }
     }
     logline("classic: could not mount %s at %s", best, CLASSIC_MEDIA_MOUNT);
+}
+
+/* Read-only page-cache prewarm of files the guest later reads through ATA.
+ *
+ * The guest never opens Linux paths: CE-ATA pread()s the card. A read of the
+ * same volume through /mnt/ipod still fills that card's page cache (Y2,
+ * 2026-12-25: fincore of /dev/mmcblk1p2 rose after reading a file on
+ * /mnt/ipod; a cold 10.8 MiB song took 0.28 s and 0.02 s when warm). This
+ * walk runs after the read-only mount and before the runner starts. It does
+ * not write the card, does not copy files into a ramdisk, and does not
+ * change guest DRAM. Music files stay on demand: warming the whole library
+ * would delay start. Files larger than 64 MiB are skipped (a 105 MiB
+ * iTunesControl of zeroes on the owner card). The total is capped so leftover
+ * RAM stays available for the guest. */
+#define MEDIA_PREWARM_CAP      (96u * 1024u * 1024u)
+#define MEDIA_PREWARM_FILE_MAX (64u * 1024u * 1024u)
+#define MEDIA_PREWARM_HEADROOM (128u * 1024u * 1024u)
+
+static unsigned long media_prewarm_budget(void)
+{
+    FILE *f = fopen("/proc/meminfo", "re");
+    char line[128];
+    unsigned long avail_kb = 0;
+
+    if (!f)
+        return MEDIA_PREWARM_CAP;
+    while (fgets(line, sizeof line, f)) {
+        if (sscanf(line, "MemAvailable: %lu kB", &avail_kb) == 1)
+            break;
+    }
+    fclose(f);
+    if (avail_kb == 0)
+        return MEDIA_PREWARM_CAP;
+    if (avail_kb * 1024ul < MEDIA_PREWARM_HEADROOM)
+        return 0;
+    if (avail_kb * 1024ul / 4ul < MEDIA_PREWARM_CAP)
+        return (unsigned long)(avail_kb * 1024ul / 4ul);
+    return MEDIA_PREWARM_CAP;
+}
+
+static size_t media_prewarm_file(const char *path, size_t budget)
+{
+    struct stat st;
+    int fd;
+    char buf[65536];
+    size_t got = 0;
+
+    if (budget == 0 || lstat(path, &st) != 0 || !S_ISREG(st.st_mode))
+        return 0;
+    if (st.st_size <= 0 || (unsigned long long)st.st_size > MEDIA_PREWARM_FILE_MAX)
+        return 0;
+    if ((unsigned long long)st.st_size > budget)
+        return 0;
+    fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return 0;
+    while (got < (size_t)st.st_size) {
+        ssize_t n = read(fd, buf, sizeof buf);
+        if (n <= 0)
+            break;
+        got += (size_t)n;
+    }
+    close(fd);
+    return got;
+}
+
+static size_t media_prewarm_tree(const char *dir, size_t budget)
+{
+    DIR *d = opendir(dir);
+    struct dirent *e;
+    size_t used = 0;
+
+    if (!d)
+        return 0;
+    while (used < budget && (e = readdir(d)) != NULL) {
+        char path[512];
+        struct stat st;
+        size_t n;
+
+        if (e->d_name[0] == '.' &&
+            (e->d_name[1] == 0 || (e->d_name[1] == '.' && e->d_name[2] == 0)))
+            continue;
+        if (snprintf(path, sizeof path, "%s/%s", dir, e->d_name) >= (int)sizeof path)
+            continue;
+        if (lstat(path, &st) != 0)
+            continue;
+        if (S_ISDIR(st.st_mode))
+            n = media_prewarm_tree(path, budget - used);
+        else
+            n = media_prewarm_file(path, budget - used);
+        used += n;
+    }
+    closedir(d);
+    return used;
+}
+
+static void classic_media_prewarm(const char *root)
+{
+    unsigned long budget = media_prewarm_budget();
+    size_t used = 0;
+    char path[512];
+
+    if (!root || !root[0] || budget == 0)
+        return;
+    snprintf(path, sizeof path, "%s/.rockbox", root);
+    used += media_prewarm_tree(path, (size_t)budget - used);
+    snprintf(path, sizeof path, "%s/iPod_Control/Artwork", root);
+    used += media_prewarm_tree(path, (size_t)budget - used);
+    snprintf(path, sizeof path, "%s/iPod_Control/iTunes", root);
+    used += media_prewarm_tree(path, (size_t)budget - used);
+    if (used)
+        logline("classic: prewarmed %zu KiB of %s into the card page cache",
+                used / 1024u, root);
 }
 
 /* Point the runner at the Classic library view, in the guest child before it
@@ -4253,6 +4480,11 @@ static const char *rockbox_view(void)
     setenv("PODIUM_DISK_VIEW", "1", 1);
     setenv("PODIUM_DISK_BYTES", size, 1);
     setenv("DISK_EXTENTS", ROCKBOX_VIEW_EXTENTS, 1);
+    /* The Rockbox extent map's largest store starts at card sector 8, which is
+     * not the FAT volume. The Classic map records the volume at sector 32768,
+     * which is the offset classic_media_mount needs. */
+    if (access(CLASSIC_VIEW_EXTENTS, R_OK) == 0)
+        classic_media_mount(CLASSIC_VIEW_EXTENTS);
     return ROCKBOX_VIEW_IMAGE;
 }
 
@@ -4293,8 +4525,23 @@ static int release_drive_share(void)
  * audio sink (or discarded when there is none). The runtime's stderr goes to
  * its own log so its status lines stay inspectable. */
 /* Reset the brightness-session state when a guest starts or restarts. */
+static void guest_clicker_active_clear(void)
+{
+    unlink(CLICK_GUEST_ACTIVE);
+}
+
+static void guest_clicker_active_set(void)
+{
+    mkdir("/run/podium", 0755);
+    int fd = open(CLICK_GUEST_ACTIVE, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd >= 0)
+        close(fd);
+}
+
 static void hal_guest_session_start(void)
 {
+    guest_clicker_active_set();
+    int saved_timeout = ir_pwr_stored_timeout_ms();
     hal.bl_session = 0;
     hal.bl_user_set = 0;
     hal.bl_base = 0;
@@ -4302,8 +4549,8 @@ static void hal_guest_session_start(void)
     hal.guest_lit = 0;
     hal.guest_level = 0;
     hal.guest_lit_at_ms = 0;
-    hal.guest_timeout_ms = 0;
-    hal.last_level = 32;
+    hal.guest_timeout_ms = saved_timeout > 0 ? saved_timeout : 0;
+    hal.last_level = ir_pwr_host_level();
     hal.wake_pending = 0;
     hal.held = 0;
     swallow_wake_release = 0;
@@ -4410,14 +4657,22 @@ static int prepare_drive_before_guest(void)
     return 0;
 }
 
-static int runner_start(struct runtime *runtime)
+static int run_progress_cmd(struct panel *panel, const char *title, const char *log_tag,
+                            const char *cmd, const char *default_err, char *err, size_t err_sz);
+
+static int runner_start(struct runtime *runtime, struct panel *panel)
 {
+    char err[160];
     int pipefd[2];
     int audio_fd;
     pid_t pid;
 
+    classic_media_close();              /* of a front end that was killed */
     /* Before anything else: no guest may start on a drive an interrupted USB
      * export left pointing at another build's folder. */
+    if (g_mode == MODE_ROCKBOX && !getenv("PODIUM_DISK_IMAGE") && !getenv("PODIUM_DISK") &&
+        access("/run/podium-usb.disk", F_OK) == 0)
+        return start_refuse(IR_SYM_CARD, "Your card is in use\n\nEject it on your computer. Then try again.");
     restore_usb_export_swap();
     if (prepare_drive_before_guest() != 0)
         return -1;
@@ -4461,7 +4716,13 @@ static int runner_start(struct runtime *runtime)
         g_guest_drive[0] = 0;
     }
 
-    if (release_drive_share() != 0)
+    /* mode_read set ROCKBOX_ROOT for this build. Inherit it as data, after
+     * sync and unshare, before the runner opens the card. Mac volumes use
+     * the internal folder manifest instead. Never race a failed unmount. */
+    if (release_drive_share() != 0 ||
+        (g_mode == MODE_ROCKBOX && g_guest_drive[0] && !drive_hfs && !getenv("PODIUM_DISK") &&
+         access("/usr/bin/iridium-rbensure", X_OK) == 0 &&
+         !run_progress_cmd(panel, "Rockbox", "rockbox", "/usr/bin/iridium-rbensure 2>&1", "", err, sizeof err)))
         return start_refuse(IR_SYM_CARD, "Your card is in use\n\nIf it's open on a computer, eject it "
                             "there. Then try again.");
     /* A Classic guest boots only its own 4 KiB-block disk. Given the Video
@@ -4818,6 +5079,16 @@ static void clear_runner_snapshots(const char *tmp_dir)
     unlink(path);
 }
 
+/* What every end of a guest has in common, whether it was stopped or left by
+ * itself: its sound, its hold on the player's power, and its view of the card. */
+static void runner_ended(struct runtime *runtime)
+{
+    runtime->started = 0;
+    audio_sink_reap(runtime);
+    activity_lease_release();
+    classic_media_close();
+}
+
 /* Reap a runtime that ended on its own before its first frame, and return its
  * exit code (0 when it still runs). The one code the front end acts on is
  * RUNNER_EXIT_FORK_ROOT: the Rockbox build's own folder is missing, and the
@@ -4831,9 +5102,8 @@ static int runner_exit_early(struct runtime *runtime)
     if (runtime->fifo_fd >= 0) { close(runtime->fifo_fd); runtime->fifo_fd = -1; }
     if (runtime->in_fd >= 0) { close(runtime->in_fd); runtime->in_fd = -1; }
     runtime->pid = -1;
-    runtime->started = 0;
-    audio_sink_reap(runtime);
-    activity_lease_release();
+    guest_clicker_active_clear();
+    runner_ended(runtime);
     return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
 }
 
@@ -4871,6 +5141,7 @@ static int runner_exit_early(struct runtime *runtime)
 #define WEDGE_SAMPLES 3
 #define WEDGE_STATUS_STALE_S 6      /* three status periods without a write */
 #define WEDGE_INPUT_SILENT_S 20     /* a press this long unanswered is a stall */
+#define WEDGE_DISK_QUIET_S 10       /* unless the guest used its disk this recently */
 
 /* The silence threshold above, overridable for a test run:
  * PODIUM_WEDGE_INPUT_SILENT_S=<seconds>. A run sets it low to prove the
@@ -4975,11 +5246,13 @@ static unsigned long long runner_irq_total(void)
 
 /* The guest's own clock from the newest status line, or -1. A wedged guest
  * keeps writing this line, so it is the signal a stale log cannot give. */
-static long long runner_guest_ms(void)
+static long long runner_guest_ms(long long *disk)
 {
     char buf[SPIN_TAIL_BYTES + 1];
+    *disk = -1;
     if (runner_log_tail(buf, SPIN_TAIL_BYTES) < 0)
         return -1;
+    *disk = wedge_guest_disk(buf);
     return wedge_guest_ms(buf);
 }
 
@@ -5008,9 +5281,7 @@ static void runner_stop(struct runtime *runtime)
                             WIFEXITED(st) ? WEXITSTATUS(st) : -WTERMSIG(st));
                 close(runtime->in_fd);
                 runtime->in_fd = -1;
-                runtime->started = 0;
-                audio_sink_reap(runtime);
-                activity_lease_release();
+                runner_ended(runtime);
                 return;
             }
             usleep(100000);
@@ -5023,9 +5294,7 @@ static void runner_stop(struct runtime *runtime)
         for (int i = 0; i < 50; i++) {
             if (waitpid(runtime->pid, NULL, WNOHANG) == runtime->pid) {
                 logline("runner: stopped");
-                runtime->started = 0;
-                audio_sink_reap(runtime);
-                activity_lease_release();
+                runner_ended(runtime);
                 return;
             }
             usleep(100000);
@@ -5033,9 +5302,7 @@ static void runner_stop(struct runtime *runtime)
         kill(runtime->pid, SIGKILL);
     }
     waitpid(runtime->pid, NULL, 0);
-    runtime->started = 0;
-    audio_sink_reap(runtime);
-    activity_lease_release();
+    runner_ended(runtime);
     logline("runner: killed after not stopping");
 }
 
@@ -5072,7 +5339,7 @@ static int capture_frame(const struct panel *panel, const char *path)
  * screen and the audio route when it closes. */
 static void radio_poll(struct runtime *runtime, struct panel *panel, struct surface *surface)
 {
-    static const char *const pages[] = { "", "bluetooth", "wifi", "wifi-setup" };
+    static const char *const pages[] = { "", "bluetooth", "wifi", "wifi-setup", "output", "youtube" };
 
     if (radio.pid > 0) {
         if (waitpid(radio.pid, NULL, WNOHANG) != radio.pid)
@@ -5134,29 +5401,72 @@ static void radio_poll(struct runtime *runtime, struct panel *panel, struct surf
     }
 }
 
-/* Run iridium-games --process after the guest stopped and show how far it is,
- * on the iPod's own "Synchronizing" page. Returns 1 when the installer exited
- * successfully; otherwise fills err with its last line. */
-static int run_game_installer(struct panel *panel, char *err, size_t err_sz)
+/* ---- FM radio handoff ----
+ *
+ * The Quick Menu's FM Radio row (iridium mode) and guest plugins ask for the
+ * Iridium FM player by creating /run/podium/fm-request. The front end asks
+ * first (--fm-confirm), then stops the guest so the tuner's capture can use
+ * the audio card alone, runs podium-radio --fm until it exits, and starts
+ * the guest again. With no guest running the player just runs. */
+#define FM_REQUEST_FILE "/run/podium/fm-request"
+
+static int fm_confirm_dialog(void)
+{
+    pid_t pid = fork();
+    int st = 0;
+
+    if (pid == 0) {
+        execl(RADIO_TOOL, "podium-radio", "--fm-confirm", (char *)NULL);
+        _exit(127);
+    }
+    if (pid < 0)
+        return 0;
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR)
+        ;
+    return WIFEXITED(st) && WEXITSTATUS(st) == 0;
+}
+
+static void fm_player_run(void)
+{
+    pid_t pid = fork();
+    int st = 0;
+
+    if (pid == 0) {
+        execl(RADIO_TOOL, "podium-radio", "--fm", (char *)NULL);
+        _exit(127);
+    }
+    if (pid < 0)
+        return;
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR)
+        ;
+}
+
+/* A helper that is done sooner than this and says nothing needs no page. */
+#define PROGRESS_PAGE_MS 700
+
+/* Run a helper that prints @progress lines and show how far it is on a
+ * progress page; the iPod's start screen comes back after it. Returns 1 when
+ * the helper exited successfully; otherwise fills err with its last plain
+ * line. */
+static int run_progress_cmd(struct panel *panel, const char *title, const char *log_tag,
+                            const char *cmd, const char *default_err, char *err, size_t err_sz)
 {
     struct ir_progress g = { .pct = -1, .doing = "Getting Ready" };
     struct ir_canvas c = { ui_back, UI_W, UI_H };
     char line[256], chunk[256];
     size_t used = 0;
-    uint64_t drawn = 0;
+    uint64_t drawn = 0, began = now_ms();
 
-    snprintf(err, err_sz, "The game didn't install. Try again.");
-    FILE *f = popen("IRIDIUM_INSTALL_GUEST_STOPPED=1 /usr/bin/iridium-install --apply 2>&1; "
-                    "rc=$?; if [ $rc -eq 0 ]; then /usr/bin/iridium-library sync 2>&1 || :; fi; exit $rc",
-                    "r");
+    snprintf(err, err_sz, "%s", default_err);
+    FILE *f = popen(cmd, "r");
     if (!f)
         return 0;
     for (;;) {
         struct pollfd pfd = { .fd = fileno(f), .events = POLLIN };
         uint64_t now = now_ms();
-        if (now - drawn >= 120) {
+        if (now - drawn >= 120 && (g.pct >= 0 || now - began >= PROGRESS_PAGE_MS)) {
             drawn = now;
-            ir_progress_draw(&c, "iPod", &g, (long long)now);
+            ir_progress_draw(&c, title, &g, (long long)now);
             panel_present_ui(panel);
         }
         int pr = poll(&pfd, 1, 120);
@@ -5177,7 +5487,7 @@ static int run_game_installer(struct panel *panel, char *err, size_t err_sz)
             used = 0;
             if (!line[0] || ir_progress_line(&g, line, (long long)now_ms()))
                 continue;
-            logline("games: %s", line);
+            logline("%s: %s", log_tag, line);
             const char *msg = line;
             if (!strncmp(msg, "error\t", 6))
                 msg += 6;
@@ -5187,7 +5497,71 @@ static int run_game_installer(struct panel *panel, char *err, size_t err_sz)
         }
     }
     int status = pclose(f);
+    if (drawn && last_screen.valid && last_screen.symbol < 0)
+        splash_render(panel, last_screen.text);
     return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+/* Run iridium-install --apply after the guest stopped and show how far it is,
+ * on the iPod's own "Synchronizing" page. Returns 1 when the installer exited
+ * successfully; otherwise fills err with its last line. */
+static int run_game_installer(struct panel *panel, char *err, size_t err_sz)
+{
+    return run_progress_cmd(panel, "iPod", "games",
+                            "IRIDIUM_INSTALL_GUEST_STOPPED=1 /usr/bin/iridium-install --apply 2>&1; "
+                            "rc=$?; if [ $rc -eq 0 ]; then "
+                            "IRIDIUM_LIBRARY_GUEST_STOPPED=1 /usr/bin/iridium-library sync 2>&1 || :; "
+                            "fi; exit $rc",
+                            "The game didn't install. Try again.", err, err_sz);
+}
+
+/* Songs from Iridium's YouTube Music page wait on the internal storage while an
+ * iPod runs, because the card is the iPod's then. Put them on the card and into
+ * the library before one starts again; "update" is there when the owner asked for
+ * that. What can't be added stays for the next start. */
+#define YT_QUEUE "/data/iridium/ytmusic"
+static void library_catch_up(struct panel *panel)
+{
+    char err[160];
+    glob_t songs = { 0 };
+    int waiting = glob(YT_QUEUE "/song.*/" "*.m4a", 0, NULL, &songs) == 0;
+
+    globfree(&songs);
+    if (access(YT_QUEUE "/update", F_OK) == 0)
+        waiting = 1;
+    if (!waiting || getenv("PODIUM_DISK_IMAGE") || access("/usr/bin/iridium-library", X_OK) != 0)
+        return;
+    unlink(YT_QUEUE "/update");
+    if (!run_progress_cmd(panel, "YouTube Music", "library",
+                          "IRIDIUM_LIBRARY_GUEST_STOPPED=1 /usr/bin/iridium-library add 2>&1",
+                          "songs are still waiting", err, sizeof err))
+        logline("library: %s", err);
+}
+
+/* The runner exited with RUNNER_EXIT_FORK_ROOT before its first frame: the
+ * build's own /.rockbox-<id> folder is not on the drive. One restore from
+ * the internal copy is allowed per start. Returns 1 when the folder is now
+ * on the drive, so the caller can start the guest again. */
+static int rockbox_folder_restore(struct panel *panel, const char *root,
+                                  int *tried)
+{
+    char err[256];
+
+    if (*tried || g_mode != MODE_ROCKBOX || !g_guest_drive[0] ||
+        getenv("PODIUM_DISK_IMAGE") || getenv("PODIUM_DISK") || access(VPOD_DRIVE_MAC, F_OK) == 0)
+        return 0;
+    if (!root)
+        root = ".rockbox";
+    *tried = 1;
+    backlight_write(32);
+    if (run_progress_cmd(panel, "Rockbox", "rockbox", "/usr/bin/iridium-rbensure --retry 2>&1",
+                         "Rockbox folder didn't copy. Try again.", err, sizeof err)) {
+        logline("rockbox: restored %s from internal storage; starting %s",
+                root, g_os_name);
+        return 1;
+    }
+    logline("rockbox: could not restore %s: %s", root, err);
+    return 0;
 }
 
 /* The guest is an RTOS: its audio buffer, USB bridge and firmware timers all
@@ -5301,6 +5675,7 @@ static void runtime_fresh(struct runtime *runtime)
     runtime->first_frame_at = 0;
     runtime->last_frame_ms = 0;
     runtime->last_input_ms = 0;
+    runtime->unanswered = 0;
     runtime->blank_logged = 0;
 }
 
@@ -5316,12 +5691,15 @@ static int guest_start(struct runtime *runtime, struct panel *panel, const char 
     runtime_fresh(runtime);
     snprintf(heading, sizeof heading, "%s %s", doing, g_os_name);
     splash_render(panel, heading);
+    hal.dark = 0;                       /* an iPod that restarts itself turns its light off first */
+    backlight_write(32);
+    library_catch_up(panel);
     start_problem.text[0] = 0;
     retry_requested = 0;
     if (access(runner, X_OK) != 0)
         start_refuse(IR_SYM_ALERT, "%s can't start\n\nPart of its software is missing from your Y2. "
                      "Install it again with Innioasis Updater.", g_os_name);
-    else if (runner_start(runtime) == 0)
+    else if (runner_start(runtime, panel) == 0)
         return 1;
     if (stop_requested)
         return 0;                       /* start_setup(): Iridium has it now */
@@ -5337,6 +5715,35 @@ static int drive_here(void)
 {
     char drive[128];
     return drive_path(drive, sizeof drive) && drive_alive(drive);
+}
+
+#define EXTRAS_HANDOFF_FILE "/run/podium/extras-handoff"
+#define GUEST_STOPPING_FILE "/run/podium/guest-stopping"
+
+static int extras_handoff_requested;
+
+static void write_guest_stopping_pid(void)
+{
+    char tmp[64];
+    mkdir("/run/podium", 0755);
+    snprintf(tmp, sizeof tmp, "%s.tmp", GUEST_STOPPING_FILE);
+    FILE *f = fopen(tmp, "w");
+    if (!f)
+        return;
+    fprintf(f, "%d\n", (int)getpid());
+    if (fclose(f) == 0)
+        rename(tmp, GUEST_STOPPING_FILE);
+    else
+        unlink(tmp);
+}
+
+static void write_oom_score_adj(int val)
+{
+    FILE *f = fopen("/proc/self/oom_score_adj", "w");
+    if (f) {
+        fprintf(f, "%d\n", val);
+        fclose(f);
+    }
 }
 
 int main(int argc, char **argv)
@@ -5355,6 +5762,7 @@ int main(int argc, char **argv)
     time_t battery_next = 0;
     long keep_awake_next = 0;
     int guest_running = 0;
+    int rockbox_folder_tried = 0;
     int boot_timeout = DEFAULT_BOOT_TIMEOUT;
     time_t guest_started = 0;
 
@@ -5510,6 +5918,7 @@ int main(int argc, char **argv)
     presenter_start(&panel, surface);
 
     inputs_open(&inputs);
+    headphones_publish();
     wheel_pad_start();
     /* A radio menu left by an earlier front end would still read the keys. */
     if (system("pkill -x podium-radio >/dev/null 2>&1") < 0)
@@ -5535,12 +5944,27 @@ int main(int argc, char **argv)
         splash_render(&panel, g_os_name);
     message_had_card = guest_running || no_runner || drive_here();
 
+    write_oom_score_adj(-500);
     int test_fd = test_keys_open();
     while (!stop_requested) {
         struct pollfd pfds[MAX_INPUTS + 2];
         nfds_t nfds = 0;
         int test_idx = -1, fifo_idx = -1;
         int ready;
+
+        if (access(EXTRAS_HANDOFF_FILE, F_OK) == 0) {
+            unlink(EXTRAS_HANDOFF_FILE);
+            extras_handoff_requested = 1;
+            write_guest_stopping_pid();
+            logline("handoff: releasing panel immediately for Iridium Get More");
+            presenter_stop();
+            iwp_close(&wheel_pad);
+            wheel_pad_on = 0;
+            inputs_close(&inputs);
+            panel_close(&panel);
+            stop_requested = 1;
+            break;
+        }
 
         if (seconds > 0) {
             struct timespec now;
@@ -5566,6 +5990,7 @@ int main(int argc, char **argv)
                 message_had_card = here;
             }
             if (retry_requested) {
+                rockbox_folder_tried = 0;
                 guest_running = guest_start(&runtime, &panel, "Starting");
                 guest_started = time(NULL);
             }
@@ -5582,7 +6007,15 @@ int main(int argc, char **argv)
                     const char *root = getenv("ROCKBOX_ROOT");
                     logline("rockbox: %s is not on the vPod drive; not starting %s on the stock folder",
                             root ? root : ".rockbox-<id>", g_os_name);
-                    message_show(&panel, IR_SYM_ALERT, "%s isn't on this card\n\nPress Menu, then choose "
+                    if (rockbox_folder_restore(&panel, root, &rockbox_folder_tried)) {
+                        clear_runner_snapshots(runtime.tmp);
+                        last_percent = -1;
+                        last_state = 0;
+                        guest_running = guest_start(&runtime, &panel, "Starting");
+                        guest_started = time(NULL);
+                        continue;
+                    }
+                    message_show(&panel, IR_SYM_ALERT, "%s isn't on this card\n\nPress {BACK}, then choose "
                                  "Settings > Software Update to install it.", g_os_name);
                 } else {
                     logline("runner: exited (%d) before its first frame", code);
@@ -5656,7 +6089,8 @@ int main(int argc, char **argv)
             static time_t wedge_at, wedge_window;
             static unsigned long long wedge_cpu;
             static long long wedge_log, wedge_log_moved;
-            static long long wedge_gt;
+            static long long wedge_gt, wedge_disk;
+            static time_t wedge_disk_moved;
             static int wedge_hits, wedge_deaf_hits, wedge_restarts;
             static int wedge_cold_tried;   /* one reset boot per front end */
             time_t wedge_now = time(NULL);
@@ -5665,7 +6099,8 @@ int main(int argc, char **argv)
                 wedge_at = wedge_now;
                 wedge_cpu = proc_cpu_ticks(runtime.pid);
                 wedge_log = runner_log_size();
-                wedge_gt = runner_guest_ms();
+                wedge_gt = runner_guest_ms(&wedge_disk);
+                wedge_disk_moved = wedge_now;
                 wedge_log_moved = wedge_now;
                 wedge_hits = 0;
                 wedge_deaf_hits = 0;
@@ -5679,7 +6114,12 @@ int main(int argc, char **argv)
                 int idle_ms = runtime.last_frame_ms
                     ? (int)(now_ms() - runtime.last_frame_ms) : 0;
                 long long wall_ms = (long long)(wedge_now - wedge_at) * 1000;
-                long long gt = runner_guest_ms();
+                long long disk;
+                long long gt = runner_guest_ms(&disk);
+                if (disk != wedge_disk) {
+                    wedge_disk = disk;
+                    wedge_disk_moved = wedge_now;
+                }
                 long long gt_delta = -1;
                 if (gt >= 0 && wedge_gt >= 0) {
                     gt_delta = gt - wedge_gt;
@@ -5703,7 +6143,7 @@ int main(int argc, char **argv)
                     wedge_hits++;
                 else
                     wedge_hits = 0;
-                /* A guest that took a key and then drew nothing is deaf even
+                /* A guest that took a row of keys and drew nothing is deaf even
                  * when its clock and its log look healthy (2026-12-14 20:07).
                  * It does not hold a whole core, so the busy rule above cannot
                  * see it. Three samples after WEDGE_INPUT_SILENT_S is about
@@ -5714,10 +6154,12 @@ int main(int argc, char **argv)
                  * bridge's disk flag (or a live transfer) stands the deaf rule
                  * down so a key can never restart the guest and drop the host's
                  * mount. Once USB ends a silent key is still caught. */
-                int usb_grace = usb_disk_ready || usb_bridge_active(wedge_now);
+                int working = usb_disk_ready || usb_bridge_active(wedge_now) ||
+                    wedge_now - wedge_disk_moved < WEDGE_DISK_QUIET_S;
                 int deaf = awake && idle_ms >= WEDGE_IDLE_S * 1000 &&
-                    wedge_input_ignored(runtime.last_input_ms, runtime.last_frame_ms,
-                                        now_ms(), wedge_silent_s() * 1000, usb_grace);
+                    wedge_input_ignored(runtime.unanswered,
+                                        runtime.last_input_ms, runtime.last_frame_ms,
+                                        now_ms(), wedge_silent_s() * 1000, working);
                 if (deaf)
                     wedge_deaf_hits++;
                 else
@@ -5878,6 +6320,64 @@ int main(int argc, char **argv)
         test_keys_poll(&runtime);
         wheel_pad_poll(&runtime);
         radio_poll(&runtime, &panel, surface);
+        /* FM Radio: the Quick Menu (or a guest plugin) asks for the Iridium
+         * player. Ask, stop the guest, play, and start the guest again. */
+        if (access(FM_REQUEST_FILE, F_OK) == 0 && radio.pid <= 0 && !radio.requested) {
+            struct input_event flush[32];
+            unlink(FM_REQUEST_FILE);
+            if (!iridium_overlay_allowed(hal.held) || access(RADIO_TOOL, X_OK) != 0) {
+                logline("fm: request ignored (hold is on or podium-radio is missing)");
+            } else {
+                int was_running = runtime.started && guest_running;
+                backlight_write(32);
+                if (wheel_pad_on) {
+                    iwp_close(&wheel_pad);
+                    wheel_pad_on = 0;
+                }
+                presenter_quiesce();
+                logline("fm: radio requested; asking");
+                if (fm_confirm_dialog()) {
+                    if (was_running) {
+                        logline("fm: stopping the guest for the radio");
+                        runner_stop(&runtime);
+                        guest_running = 0;
+                    }
+                    fm_player_run();
+                    /* Keys pressed in the player must not reach the restarted guest. */
+                    for (int i = 0; i < inputs.count; i++)
+                        while (read(inputs.fd[i], flush, sizeof flush) > 0)
+                            ;
+                    if (was_running && !stop_requested) {
+                        clear_runner_snapshots(runtime.tmp);
+                        last_percent = -1;
+                        last_state = 0;
+                        guest_running = guest_start(&runtime, &panel, "Restarting");
+                        guest_started = time(NULL);
+                        logline("fm: radio finished; guest restarted");
+                    } else if (!was_running) {
+                        hal.wake_until_ms = now_ms() + hal_wake_ms();
+                        backlight_write(hal_wake_level());
+                        audio_route_apply(&runtime, 1);
+                    }
+                    wheel_pad_start();
+                } else {
+                    logline("fm: start cancelled");
+                    for (int i = 0; i < inputs.count; i++)
+                        while (read(inputs.fd[i], flush, sizeof flush) > 0)
+                            ;
+                    hal.wake_until_ms = now_ms() + hal_wake_ms();
+                    backlight_write(hal_wake_level());
+                    if (runtime.frame_seen || !last_screen.valid)
+                        panel_present_surface(&panel, surface);
+                    else if (last_screen.symbol < 0)
+                        splash_render(&panel, last_screen.text);
+                    else
+                        message_render(&panel, last_screen.symbol, last_screen.text);
+                    audio_route_apply(&runtime, 1);
+                    wheel_pad_start();
+                }
+            }
+        }
         /* A game comes over Wi-Fi: offline, the network list opens over the
          * running iPod first, and the request ends if none is chosen. */
         int game_ready = game.requested && radio.pid <= 0 && !radio.requested;
@@ -5930,9 +6430,13 @@ int main(int argc, char **argv)
                 wheel_pad_start();
             }
             if (runtime.started) {
+                char apply_err[160];
                 logline("runner: restart requested from the Quick Menu");
                 backlight_write(32);
                 runner_stop(&runtime);
+                if (access("/data/iridium/staged", F_OK) == 0 &&
+                    !run_game_installer(&panel, apply_err, sizeof apply_err))
+                    logline("runner: get-more apply failed: %s", apply_err);
                 last_percent = -1;
                 last_state = 0;
                 guest_running = guest_start(&runtime, &panel, "Restarting");
@@ -5958,9 +6462,8 @@ int main(int argc, char **argv)
 
         int status = 0;
         if (runtime.started && waitpid(runtime.pid, &status, WNOHANG) == runtime.pid) {
-            runtime.started = 0;
-            audio_sink_reap(&runtime);
-            activity_lease_release();
+            guest_clicker_active_clear();
+            runner_ended(&runtime);
             guest_running = 0;
             if (runtime.in_fd >= 0) {
                 close(runtime.in_fd);
@@ -5984,6 +6487,27 @@ int main(int argc, char **argv)
                 stop_requested = 1;
                 continue;
             }
+            /* The runner can exit before the loop's early check runs, so the
+             * fork-root exit is handled here too; otherwise it fell through to
+             * the generic error and never restored the build's folder. */
+            if (!runtime.frame_seen && WIFEXITED(status) &&
+                WEXITSTATUS(status) == 78) {
+                const char *root = getenv("ROCKBOX_ROOT");
+                logline("rockbox: %s is not on the vPod drive; not starting %s on the stock folder",
+                        root ? root : ".rockbox-<id>", g_os_name);
+                if (rockbox_folder_restore(&panel, root, &rockbox_folder_tried)) {
+                    clear_runner_snapshots(runtime.tmp);
+                    last_percent = -1;
+                    last_state = 0;
+                    guest_running = guest_start(&runtime, &panel, "Starting");
+                    guest_started = time(NULL);
+                    continue;
+                }
+                backlight_write(32);
+                message_show(&panel, IR_SYM_ALERT, "%s isn't on this card\n\nPress {BACK}, then choose "
+                             "Settings > Software Update to install it.", g_os_name);
+                continue;
+            }
             logline("runner: exited (status 0x%x); returning to selector", status);
             if (!runtime.frame_seen) {
                 backlight_write(32);
@@ -5997,41 +6521,39 @@ int main(int argc, char **argv)
              * up; its buttons start again or return to the selector, and a real
              * wedge is handled by the clock and input guards above. */
             if (!no_runner && runtime.frame_seen) {
-                /* The guest owns the panel, including its own lock and idle
-                 * screens. An unexpected exit must not replace that with the
-                 * Iridium selector: keep the last frame and restart the guest
-                 * in place. Reset the previous guest's frame and wedge state so
-                 * the new one is judged on its own frames. A clean power-off
-                 * and the Quick Menu's Shut down iPod still return to the
-                 * selector. */
-                logline("runner: guest exited; keeping the panel and restarting in place");
-                runtime_fresh(&runtime);
-                if (runner_start(&runtime) == 0) {
-                    guest_running = 1;
-                    guest_started = time(NULL);
-                    continue;
-                }
-                stop_requested = 1;
+                /* An unexpected end must not lead to the Iridium selector: the
+                 * iPod starts again behind its own start screen. A clean
+                 * power-off and the Quick Menu's Shut down iPod do lead there. */
+                logline("runner: guest exited; starting it again");
+                guest_running = guest_start(&runtime, &panel, "Restarting");
+                guest_started = time(NULL);
+                continue;
             }
         }
         if (!runtime.started && no_runner)
             continue;
     }
 
-    presenter_stop();
-    capture_frame(&panel, capture);
-    iwp_close(&wheel_pad);
-    wheel_pad_on = 0;
+    if (!extras_handoff_requested) {
+        presenter_stop();
+        capture_frame(&panel, capture);
+        iwp_close(&wheel_pad);
+        wheel_pad_on = 0;
+    }
     runner_write(&runtime, "mcbpf&", 6);
     runner_stop(&runtime);
-    inputs_close(&inputs);
-    backlight_write(32);
-    if (panel.fd >= 0)
-        ioctl(panel.fd, FBIOBLANK, FB_BLANK_UNBLANK);
-    panel_close(&panel);
+    if (!extras_handoff_requested) {
+        inputs_close(&inputs);
+        backlight_write(32);
+        if (panel.fd >= 0)
+            ioctl(panel.fd, FBIOBLANK, FB_BLANK_UNBLANK);
+        panel_close(&panel);
+    }
     free(surface);
     if (access("/usr/bin/iridium-vpod", X_OK) == 0)
         system("/usr/bin/iridium-vpod screenshots >/dev/null 2>&1");
+    if (extras_handoff_requested)
+        unlink(GUEST_STOPPING_FILE);
     logline("podium-emulator: stopped");
     return 0;
 }

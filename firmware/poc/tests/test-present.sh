@@ -103,7 +103,15 @@ run_ctl rockbox acc-mic on > /dev/null || fail "acc-mic on failed"
 mkdir -p "$tmp/fm"
 printf '1\n' > "$tmp/fm/power"
 printf '91700\n' > "$tmp/fm/frequency"
-run_ctl rockbox acc-fm on > /dev/null || fail "acc-fm on failed"
+# Rockbox has no FM radio path: attaching it must be refused, while turning
+# an already-attached remote off stays allowed.
+if run_ctl rockbox acc-fm on > "$tmp/rb-fm.txt" 2>&1; then
+    fail "Rockbox was allowed the FM radio accessory"
+fi
+grep -q "^error	.*FM" "$tmp/rb-fm.txt" || fail "the Rockbox FM refusal is unclear"
+run_ctl rockbox acc-fm off > /dev/null || fail "Rockbox could not clear an old FM choice"
+# The iPod software can attach and withdraw the radio remote.
+run_ctl ipod acc-fm on > /dev/null || fail "acc-fm on failed for the iPod software"
 [ "$(cat "$tmp/fm/power")" = 1 ] || fail "the menu powered the tuner itself"
 [ "$(cat "$tmp/fm/frequency")" = 91700 ] || fail "the menu tuned the tuner itself"
 [ "$(cat "$tmp/acc/fm-device")" = alsa:plughw:0,2 ] || fail "the tuner capture was not recorded"
@@ -111,20 +119,20 @@ run_ctl rockbox acc-fm on > /dev/null || fail "acc-fm on failed"
 # The guest's Radio Remote writes the station it tunes. Toggling the menu
 # switch must preserve that frequency line and never touch the tuner itself.
 printf 'on\n101700\n' > "$tmp/acc/fm"
-run_ctl rockbox acc-state > "$tmp/acc.txt" || fail "acc-state failed"
+run_ctl ipod acc-state > "$tmp/acc.txt" || fail "acc-state failed"
 grep -qx "mic	on" "$tmp/acc.txt" || fail "acc-state misses the microphone"
 grep -qx "fm	on" "$tmp/acc.txt" || fail "acc-state misses the FM radio"
 grep -qx "freq	101700" "$tmp/acc.txt" || fail "acc-state misses the frequency"
 grep -qx "mic_available	1" "$tmp/acc.txt" || fail "acc-state misses the microphone device"
 grep -qx "fm_available	1" "$tmp/acc.txt" || fail "acc-state misses the FM device"
-run_ctl rockbox acc-fm off > /dev/null || fail "acc-fm off failed"
+run_ctl ipod acc-fm off > /dev/null || fail "acc-fm off failed"
 [ "$(cat "$tmp/fm/power")" = 1 ] || fail "the menu powered the tuner off itself"
 [ "$(sed -n 1p "$tmp/acc/fm")" = off ] || fail "the FM switch was not cleared"
 [ "$(sed -n 2p "$tmp/acc/fm")" = 101700 ] || fail "switching the radio dropped the station"
-run_ctl rockbox acc-fm on > /dev/null || fail "acc-fm on again failed"
+run_ctl ipod acc-fm on > /dev/null || fail "acc-fm on again failed"
 [ "$(cat "$tmp/fm/frequency")" = 91700 ] || fail "the menu retuned on attach"
 [ "$(sed -n 2p "$tmp/acc/fm")" = 101700 ] || fail "reattaching dropped the station"
-run_ctl rockbox acc-fm on 12 > /dev/null 2>&1 && fail "acc-fm still accepted a frequency"
+run_ctl ipod acc-fm on 12 > /dev/null 2>&1 && fail "acc-fm still accepted a frequency"
 run_ctl rockbox mic-source bogus >/dev/null 2>&1 && fail "mic-source accepted an unknown source"
 pass "ctl state and capability gating"
 
@@ -174,6 +182,32 @@ printf '%s\n' "$*" >> "$PODIUM_TEST_LOG"
 case "$1" in
 present)   printf 'computer\t%s\n' "${PODIUM_TEST_GUEST:-rockbox}" ;;
 acc-state) printf 'mic\toff\nfm\t%s\nfreq\t98500\nmic_source\t%s\n' "${PODIUM_TEST_FM:-off}" "${PODIUM_TEST_MIC_SOURCE:-internal}" ;;
+fm-state)
+    mode=${PODIUM_TEST_FM_MODE:-}
+    if [ -z "$mode" ]; then
+        case "${PODIUM_TEST_GUEST:-rockbox}" in rockbox*) mode=iridium;; *) mode=native;; esac
+    fi
+    jack=${PODIUM_TEST_JACK:-}
+    if [ -z "$jack" ]; then
+        case "${PODIUM_TEST_GUEST:-rockbox}" in rockbox*) jack=0;; *) jack=1;; esac
+    fi
+    printf 'available\t1\njack\t%s\nmode\t%s\npowered\t%s\nkhz\t96500\nsignal\t-48\nstereo\t0\ncapture\tplughw:0,2\n' "$jack" "$mode" "${PODIUM_TEST_POWERED:-0}" ;;
+fm-jack)
+    jack=${PODIUM_TEST_JACK:-}
+    if [ -z "$jack" ]; then
+        case "${PODIUM_TEST_GUEST:-rockbox}" in rockbox*) jack=0;; *) jack=1;; esac
+    fi
+    printf '%s\n' "$jack" ;;
+fm-mode)
+    mode=${PODIUM_TEST_FM_MODE:-}
+    if [ -z "$mode" ]; then
+        case "${PODIUM_TEST_GUEST:-rockbox}" in rockbox*) mode=iridium;; *) mode=native;; esac
+    fi
+    printf '%s\n' "$mode" ;;
+fm-stations|fm-scan) printf '95100\t-30\n102400\t-31\n' ;;
+fm-tune)   printf 'khz\t%s\nok\n' "${2:-0}" ;;
+fm-seek)   printf 'khz\t102400\nok\n' ;;
+fm-power|fm-open) echo ok ;;
 route)     printf 'speaker\n' ;;
 upscale|enhance)
     f="$PODIUM_TEST_LOG.$1"
@@ -184,9 +218,11 @@ esac
 EOF
 chmod 755 "$tmp/ctl"
 
-menu() {             # menu KEYS LOGFILE UIDIR GUEST [FM]
+menu() {             # menu KEYS LOGFILE UIDIR GUEST [FM] [JACK] [FMMODE]
     PODIUM_RADIO_TEST="$3" PODIUM_RADIO_CTL="$tmp/ctl" PODIUM_TEST_LOG="$2" \
-    PODIUM_TEST_GUEST="$4" PODIUM_TEST_FM="${5:-off}" PODIUM_RADIO_KEYS="$1" \
+    PODIUM_TEST_GUEST="$4" PODIUM_TEST_FM="${5:-off}" \
+    PODIUM_TEST_JACK="${6:-}" PODIUM_TEST_FM_MODE="${7:-}" \
+    PODIUM_RADIO_KEYS="$1" \
         "$tmp/podium-radio" ||
         fail "podium-radio exited non-zero for keys $1"
 }
@@ -198,7 +234,7 @@ menu() {             # menu KEYS LOGFILE UIDIR GUEST [FM]
 # Down twice there reaches the iAP dock row. The guest is Rockbox, so the page
 # must explain and store nothing.
 : > "$tmp/log1"
-menu "ddddddddddssdssddsbb" "$tmp/log1" "$tmp/ui1" rockbox
+menu "dddddddddddssdssddsbb" "$tmp/log1" "$tmp/ui1" rockbox
 grep -qx "present" "$tmp/log1" || fail "the page never asked for the connection"
 grep -qx "acc-state" "$tmp/log1" || fail "the page never asked for the accessory state"
 grep -q "^present-set" "$tmp/log1" && fail "the menu stored a choice for Rockbox"
@@ -207,7 +243,7 @@ pass "menu refuses an unsupported accessory"
 
 # One Down reaches Charger, which Rockbox can use: the ctl must be called.
 : > "$tmp/log2"
-menu "ddddddddddssdssdsbb" "$tmp/log2" "$tmp/ui2" rockbox
+menu "dddddddddddssdssdsbb" "$tmp/log2" "$tmp/ui2" rockbox
 grep -qx "present-set charge" "$tmp/log2" || fail "the charger choice never reached the ctl"
 pass "menu sends a supported connection to the ctl"
 
@@ -215,7 +251,7 @@ pass "menu sends a supported connection to the ctl"
 # the refusal above is the guest check and not a row the keys never reached.
 mkdir -p "$tmp/ui3"
 : > "$tmp/log3"
-menu "ddddddddddssdssddsbb" "$tmp/log3" "$tmp/ui3" ipod
+menu "dddddddddddssdssddsbb" "$tmp/log3" "$tmp/ui3" ipod
 grep -qx "present-set dock" "$tmp/log3" || fail "the dock row is unreachable for the iPod software"
 pass "menu offers the dock to the iPod software"
 
@@ -224,10 +260,10 @@ pass "menu offers the dock to the iPod software"
 # choose it.
 mkdir -p "$tmp/ui4" "$tmp/ui5"
 : > "$tmp/log4"
-menu "ddddddddddssdssdddsbb" "$tmp/log4" "$tmp/ui4" rockbox
+menu "dddddddddddssdssdddsbb" "$tmp/log4" "$tmp/ui4" rockbox
 grep -q "^present-set" "$tmp/log4" && fail "the menu stored the iAP cable for Rockbox"
 : > "$tmp/log5"
-menu "ddddddddddssdssdddsbb" "$tmp/log5" "$tmp/ui5" ipod
+menu "dddddddddddssdssdddsbb" "$tmp/log5" "$tmp/ui5" ipod
 grep -qx "present-set serial" "$tmp/log5" || fail "the cable row is unreachable for the iPod software"
 pass "menu offers the iAP cable to the iPod software only"
 
@@ -248,34 +284,81 @@ menu "dsdsb" "$tmp/log13" "$tmp/ui13" ipod
 grep -qx "usb-prefer linux" "$tmp/log13" || fail "the Mode row never switched to Alternative"
 pass "menu switches the USB mode in one press"
 
-# With the radio remote attached the top page must not offer a radio of its
-# own: the firmware's Radio menu is the radio then. Row 0 says so and does
-# nothing (no acc-fm verb), and the rest of the page keeps its place, so the
-# connection page is still reachable.
-mkdir -p "$tmp/ui6" "$tmp/ui7"
+# The top-page FM Radio row toggles the radio remote both ways for the iPod
+# software (including withdrawing it while attached), and is not offered at
+# all for Rockbox.
+mkdir -p "$tmp/ui6" "$tmp/ui7" "$tmp/ui6r" "$tmp/ui7r"
 : > "$tmp/log6"
 menu "sb" "$tmp/log6" "$tmp/ui6" ipod on
-grep -q "^acc-fm" "$tmp/log6" && fail "the page still offers a radio while the remote is attached"
+grep -qx "acc-fm off" "$tmp/log6" || fail "the attached radio remote could not be turned off from the top page"
+: > "$tmp/log6b"
+menu "sb" "$tmp/log6b" "$tmp/ui6" ipod off
+grep -qx "acc-fm on" "$tmp/log6b" || fail "the top page did not turn the radio remote on"
+: > "$tmp/log6r"
+menu "sb" "$tmp/log6r" "$tmp/ui6r" rockbox on
+grep -q "^acc-fm" "$tmp/log6r" && fail "Rockbox was still offered the FM radio row"
 : > "$tmp/log7"
-menu "ddddddddddssdssddsb" "$tmp/log7" "$tmp/ui7" ipod on
+menu "dddddddddddssdssddsb" "$tmp/log7" "$tmp/ui7" ipod on
 grep -qx "present" "$tmp/log7" || fail "the connection page moved when the radio row changed"
-pass "menu hands the radio to the firmware once the remote is attached"
+pass "FM radio toggles off for the iPod software and is hidden for Rockbox"
+
+# With headphones in, Rockbox gets the FM Radio row in Iridium mode: it hands
+# the front end the request for the Iridium FM player, which asks the one
+# question (--fm-confirm), stops the guest and starts --fm.
+mkdir -p "$tmp/ui6i"
+: > "$tmp/log6i"
+menu "s" "$tmp/log6i" "$tmp/ui6i" rockbox off 1
+
+grep -qx "fm-open" "$tmp/log6i" || fail "the FM radio row did not ask for the FM player"
+grep -q "^acc-fm" "$tmp/log6i" && fail "Iridium FM mode attached the radio remote"
+pass "FM radio in Iridium mode asks the front end for the FM player"
+
+# No plug in the 3.5 mm jack means no antenna: the row is not offered at all.
+mkdir -p "$tmp/ui6h"
+: > "$tmp/log6h"
+menu "ss" "$tmp/log6h" "$tmp/ui6h" ipod off 0
+grep -qx "usb-connect-now" "$tmp/log6h" || fail "without headphones the first row was not USB"
+grep -q "^acc-fm" "$tmp/log6h" && fail "the FM radio row was offered without headphones"
+pass "FM radio is hidden when no headphones are plugged in"
+
+# The question itself: Start Radio exits 0, Menu exits 1.
+mkdir -p "$tmp/ui6c"
+PODIUM_RADIO_TEST="$tmp/ui6c" PODIUM_RADIO_KEYS=s "$tmp/podium-radio" --fm-confirm ||
+    fail "--fm-confirm did not accept Start Radio"
+if PODIUM_RADIO_TEST="$tmp/ui6c" PODIUM_RADIO_KEYS=b "$tmp/podium-radio" --fm-confirm; then
+    fail "--fm-confirm accepted Menu as yes"
+fi
+pass "the FM radio question takes yes and no"
+
+# The Iridium FM player: tune, then stop through the question. The stand-in
+# ctl answers the tuner verbs, so the whole flow runs without sound hardware.
+mkdir -p "$tmp/ui6p"
+: > "$tmp/log6p"
+PODIUM_RADIO_TEST="$tmp/ui6p" PODIUM_RADIO_CTL="$tmp/ctl" PODIUM_TEST_LOG="$tmp/log6p" \
+PODIUM_TEST_GUEST=rockbox PODIUM_TEST_JACK=1 PODIUM_RADIO_KEYS="rbs" \
+    "$tmp/podium-radio" --fm || fail "--fm exited non-zero"
+grep -qx "fm-power on" "$tmp/log6p" || fail "the FM player did not power the tuner on"
+grep -qx "fm-tune 96600" "$tmp/log6p" || fail "right did not tune up 100 kHz"
+grep -qx "fm-power off" "$tmp/log6p" || fail "the FM player did not power the tuner off"
+set -- "$tmp/ui6p"/*.ppm
+[ -s "$1" ] || fail "the FM player drew nothing"
+pass "the FM player tunes and stops"
 
 # Restart iPod and Shut Down iPod are on the top page. Both ask first, then send
 # their verb. Shutting down also closes the menu so the selector can own the
 # panel; Back at the question sends nothing.
 mkdir -p "$tmp/ui9" "$tmp/ui10"
 : > "$tmp/log9"
-menu "dddddddss" "$tmp/log9" "$tmp/ui9" ipod
+menu "ddddddddss" "$tmp/log9" "$tmp/ui9" ipod
 grep -qx "guest-restart" "$tmp/log9" || fail "Restart iPod never reached the ctl"
 grep -q "^present-set" "$tmp/log9" && fail "Restart iPod changed the USB role"
 pass "menu restarts the guest from its top page"
 : > "$tmp/log10"
-menu "ddddddddss" "$tmp/log10" "$tmp/ui10" ipod
+menu "dddddddddss" "$tmp/log10" "$tmp/ui10" ipod
 grep -qx "guest-stop" "$tmp/log10" || fail "Stop guest never reached the ctl"
 pass "menu stops the guest from its top page"
 : > "$tmp/log10b"
-menu "dddddddsb" "$tmp/log10b" "$tmp/ui10" ipod
+menu "ddddddddsb" "$tmp/log10b" "$tmp/ui10" ipod
 grep -q "guest-restart" "$tmp/log10b" && fail "Restart iPod did not wait for an answer"
 pass "restarting waits for an answer"
 
@@ -284,7 +367,7 @@ pass "restarting waits for an answer"
 # microphone row on the Advanced page itself.
 mkdir -p "$tmp/ui11"
 : > "$tmp/log11"
-menu "ddddddddddsssdsbbbb" "$tmp/log11" "$tmp/ui11" ipod
+menu "dddddddddddsssdsbbbb" "$tmp/log11" "$tmp/ui11" ipod
 grep -qx "mic-source bluetooth" "$tmp/log11" ||
     fail "the microphone-source choice never reached the ctl"
 pass "menu nests microphone source under Advanced > Development"
@@ -293,7 +376,7 @@ pass "menu nests microphone source under Advanced > Development"
 # same letter as "on") and one Select toggles each row to on.
 mkdir -p "$tmp/ui12"
 : > "$tmp/log12"
-menu "ddddddddddsddsusddsb" "$tmp/log12" "$tmp/ui12" ipod
+menu "dddddddddddsddsusddsb" "$tmp/log12" "$tmp/ui12" ipod
 grep -qx "enhance on" "$tmp/log12" || fail "Image enhancement did not toggle from off to on"
 grep -qx "upscale on" "$tmp/log12" || fail "Upscaling did not toggle from off to on"
 pass "menu toggles upscaling and image enhancement from off to on"
