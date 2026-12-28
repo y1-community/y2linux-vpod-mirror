@@ -2,7 +2,7 @@
 
 Iridium runs iPod Classic software on an Innioasis Y2. You do not need an Apple `.ipsw` file, a real iPod, or a separate Wi-Fi, Bluetooth, and FM radio firmware download; everything needed to run the player is already inside the preview package.
 
-This is a preview release. Read **What works, and what does not yet** at the bottom before you flash your daily player. For screenshots, architecture diagrams, and the current Y2 vs VM verification matrix, see [FEATURES-AND-PROGRESS.md](FEATURES-AND-PROGRESS.md).
+This is a preview release, and you are testing a brand new emulator. vPod is a new iPod classic emulator, and Iridium is the Linux distribution that runs it on the Innioasis Y2. The software is still in development and can have bugs. Read **What works, and what does not yet** at the bottom before you flash your daily player. Report an issue on [GitHub](https://github.com/ryan-specter/y2linux-vpod/issues/new), or join the [Discord](https://discord.gg/zHrT2zrcek) and send a message. For screenshots, architecture diagrams, and the current Y2 vs VM verification matrix, see [FEATURES-AND-PROGRESS.md](FEATURES-AND-PROGRESS.md).
 
 ## What you need
 
@@ -65,6 +65,8 @@ To update an existing Iridium or Y2Linux install while keeping your settings and
 - The other belongs to the player's own Linux system. The programs behind Rockbox plugins, RepriseOS extensions and Iridium's own extras are installed there, and it leaves room for later ones. It takes at least 8 GB on cards bigger than 16 GB, about 4 GB on a 16 GB card, and about 2 GB on cards of 8 GB or less.
 
 The questions on the player are in English only for now. The iPod itself asks for its language when it starts for the first time, after the set-up.
+
+**Date and time.** You can set the clock inside the firmware's own settings (Settings > Time & Date in Rockbox, PodBox and RockPod; Settings > General > Date & Time in RepriseOS and iPod classic). A new time sets the Y2 system clock, is saved to the player's hardware RTC, and network time corrects it again when the Y2 is online. You can set the time without Wi-Fi.
 
 Start-up screens use a logo with a moving white segmented loading spinner (OS X / iPod classic style): the Iridium logo while Linux starts, the Apple logo while the emulator starts and when the guest starts. Screens that cannot animate show the logo with a centred "...". Text is shown only for errors.
 
