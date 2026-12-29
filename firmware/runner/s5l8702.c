@@ -19,6 +19,7 @@
 #endif
 
 #include "pmu_cable.h"
+#include "battery_anchor.h"
 #include "vpu.h"
 #include "s5l8702.h"
 #include "video_yuv.h"
@@ -601,6 +602,7 @@ static int pmu_boot_clock;           /* the clock above has been taken */
 static int pmu_vbus(void);           /* the one cable-state owner */
 static void jack_reset(void);
 static void jack_tick(void);
+static void fm_audio_guard(void);
 static int jack_plugged;             /* -1 until the first reset */
 static uint64_t jack_plug_at_us;
 static int jack_trace;
@@ -1278,27 +1280,33 @@ static int s5l_host_battery(int *percent, char *state) {
                                         : !test_path && access("/run/podium/charged", F_OK) == 0;
             if (pct < 0) pct = 0;
             if (pct > 100) pct = 100;
-            /* Classic charge UI 0x080498b8 returns Charged (3) when
-             * 0x082b3094 reads GPIO pin 92 high, and Charging (1) when it
-             * is low. Pin 92 follows batt_state 'c'. Charged is 100 % on a
-             * cable; below that a charge source stays 'c' so the guest
-             * draws the bolt, not the plug. A full pack or podium-charge's
-             * end-of-charge mark (with a high pack) is Charged at 100 %. */
-            if (!cable)
-                st = 'u';
-            else if (pct >= 100 || full ||
-                     (mark_on && (pct >= 90 || uv >= 4000000))) {
-                if (!full && pct < 100 && !mark_on)
-                    st = 'c';
-                else {
+            {
+                int anchor = podium_full_anchor(battery, test_path);
+                int shown = podium_full_scaled(pct, anchor);
+
+                /* Classic charge UI 0x080498b8 returns Charged (3) when
+                 * 0x082b3094 reads GPIO pin 92 high, and Charging (1) when it
+                 * is low. Pin 92 follows batt_state 'c'. Charged is 100 % on a
+                 * cable; below that a charge source stays 'c' so the guest
+                 * draws the bolt, not the plug. 99 % or more on a cable, a full
+                 * pack, the platform's Full status or podium-charge's
+                 * end-of-charge mark (with a high pack) is Charged at 100 %
+                 * (the Y2 gauge often rests at 99 % when the cell is full).
+                 * The finish anchor scales the gauge up so an unplugged full
+                 * pack keeps showing 100 %, but it never makes a charging cable
+                 * Charged. */
+                if (!cable)
+                    st = 'u';
+                else if (pct >= 99 || full ||
+                         (mark_on && (pct >= 90 || uv >= 4000000))) {
                     st = 'f';
-                    pct = 100;
+                    shown = 100;
+                } else {
+                    st = 'c';
                 }
-            } else {
-                st = 'c';
+                *percent = shown;
+                *state = st;
             }
-            *percent = pct;
-            *state = st;
             return 0;
         }
     }
@@ -1308,7 +1316,7 @@ static int s5l_host_battery(int *percent, char *state) {
         int pct = atoi(buf);
         if (pct >= 0 && pct <= 100) {
             *percent = pct;
-            *state = !cable ? 'u' : (pct >= 100 ? 'f' : 'c');
+            *state = !cable ? 'u' : (pct >= 99 ? 'f' : 'c');
             return 0;
         }
     }
@@ -1331,7 +1339,7 @@ static int s5l_host_power_sync(void) {
         if (s5l.batt_state != 'u' || !pmu_live_cable())
             return 0;
         pct = s5l.batt_pct;
-        st = pct >= 100 ? 'f' : 'c';
+        st = pct >= 99 ? 'f' : 'c';
     }
     if (pct == s5l.batt_pct && st == s5l.batt_state)
         return 0;
@@ -6850,9 +6858,14 @@ static void panel_sync_tick(uint64_t now_us) {
 }
 
 void s5l8702_tick(uint64_t now_us) {
+    static uint64_t fm_guard_us;
     s5l.last_tick_us = now_us;
     i2c_deliver(now_us);
     panel_sync_tick(now_us);
+    if (now_us - fm_guard_us >= 200000ull) {
+        fm_guard_us = now_us;
+        fm_audio_guard();
+    }
     if (vpu_busy) {
         int bad;
         if (vpu_finished(&bad)) {
@@ -8911,14 +8924,75 @@ static void guest_reply(uint32_t ptr, uint32_t cap, const char *text) {
  * the tuner. The existing Iridium FM player stops the guest and owns the whole
  * panel; a Rockbox plugin cannot use that. Operations 51..55 run the same
  * podium-radio-ctl tuner verbs, while 56 relays the FM capture PCM to the
- * active ALSA output and 57 returns the platform's RDS text. */
+ * active ALSA output and 57 returns the platform's RDS text.
+ *
+ * Under podium-emulator the guest runtime's stdout is the guest PCM pipe, and
+ * the front end keeps one aplay sink open on the Y2's only playback PCM. A
+ * second aplay on the same card is refused with EBUSY, so when AUDIO_OUT is
+ * "-" the relay's arecord writes straight into that same pipe and the
+ * runtime's own i2s_out samples are dropped (i2s_set_external) until the
+ * relay stops. Elsewhere (tests, standalone runner) the old arecord | aplay
+ * pair plays to the route's ALSA output. */
 static pid_t fm_audio_cap, fm_audio_play;
 static int fm_audio_atexit;
+static int fm_audio_pipe;       /* the arecord child writes into the guest PCM pipe */
+
+static void fm_audio_stop(void);
+
+static int fm_audio_pipe_mode(void) {
+    const char *out = getenv("AUDIO_OUT");
+
+    return out && !strcmp(out, "-");
+}
+
+static int fm_audio_pipe_start(const char *capdev) {
+    pid_t cap;
+
+    fm_audio_stop();
+    cap = fork();
+    if (cap < 0) return -1;
+    if (cap == 0) {
+        int nul, w;
+        cloexec_from(3);
+        signal(SIGPIPE, SIG_DFL);
+        /* A fresh description of the pipe for the child: blocking writes, no
+         * O_NONBLOCK inherited from the runtime's own stdout. */
+        w = open("/proc/self/fd/1", O_WRONLY);
+        if (w >= 0) {
+            dup2(w, STDOUT_FILENO);
+            if (w > 2) close(w);
+        }
+        nul = open("/dev/null", O_RDWR);
+        if (nul >= 0) {
+            dup2(nul, STDIN_FILENO);
+            dup2(nul, STDERR_FILENO);
+            if (nul > 2) close(nul);
+        }
+        /* The emulator's sink runs at the guest's 44.1 kHz rate; plughw
+         * resamples the MT6627's 48 kHz capture to it. */
+        execlp("arecord", "arecord", "-q", "-t", "raw", "-f", "S16_LE",
+               "-r", "44100", "-c", "2", "-D", capdev, (char *)NULL);
+        _exit(127);
+    }
+    fm_audio_cap = cap;
+    fm_audio_play = 0;
+    fm_audio_pipe = 1;
+    i2s_set_external(1);
+    if (!fm_audio_atexit) {
+        atexit(fm_audio_stop);
+        fm_audio_atexit = 1;
+    }
+    return 0;
+}
 
 static void fm_audio_stop(void) {
     pid_t p[2];
     int n = 0;
 
+    if (fm_audio_pipe) {
+        fm_audio_pipe = 0;
+        i2s_set_external(0);
+    }
     if (fm_audio_cap > 0) p[n++] = fm_audio_cap;
     if (fm_audio_play > 0) p[n++] = fm_audio_play;
     fm_audio_cap = 0;
@@ -8942,6 +9016,18 @@ static void fm_audio_stop(void) {
     }
 }
 
+/* The 3.5 mm plug is the FM antenna and its removal is the Radio Remote
+ * disconnecting: stop any guest relay still playing FM, whatever the guest
+ * does. */
+static void fm_audio_guard(void) {
+    if (fm_audio_cap <= 0 && fm_audio_play <= 0 && !fm_audio_pipe)
+        return;
+    if (dock_jack())
+        return;
+    fm_audio_stop();
+    fprintf(stderr, "fm: audio relay off (jack out)\n");
+}
+
 static int fm_audio_running(void) {
     int cap_alive = 0, play_alive = 0;
 
@@ -8955,6 +9041,12 @@ static int fm_audio_running(void) {
         if (r == fm_audio_play || (r < 0 && errno == ECHILD)) fm_audio_play = 0;
         else if (r == 0) play_alive = 1;
     }
+    if (fm_audio_pipe) {
+        if (cap_alive) return 1;
+        fm_audio_pipe = 0;              /* arecord ended: give the pipe back */
+        i2s_set_external(0);
+        return 0;
+    }
     if (!cap_alive || !play_alive) {
         if (fm_audio_cap > 0 || fm_audio_play > 0) fm_audio_stop();
         return 0;
@@ -8966,6 +9058,8 @@ static int fm_audio_start(const char *capdev, const char *outdev) {
     int pfd[2];
     pid_t cap, play;
 
+    if (fm_audio_pipe_mode())
+        return fm_audio_pipe_start(capdev);
     fm_audio_stop();
     if (pipe(pfd) != 0) return -1;
     cap = fork();
@@ -9046,6 +9140,7 @@ static void fm_audio_output(char *out, size_t cap) {
 static int32_t radio_fm_audio(const char *req, uint32_t reply_ptr, uint32_t reply_cap) {
     if (!strcmp(req, "off")) {
         fm_audio_stop();
+        fprintf(stderr, "fm: audio relay off\n");
         guest_reply(reply_ptr, reply_cap, "ok\n");
         return 0;
     }
@@ -9063,11 +9158,15 @@ static int32_t radio_fm_audio(const char *req, uint32_t reply_ptr, uint32_t repl
         else if (env_cap && *env_cap) snprintf(capdev, sizeof capdev, "%.*s", (int)sizeof capdev - 1, env_cap);
         else snprintf(capdev, sizeof capdev, "%s", "plughw:0,2");
         capdev[strcspn(capdev, "\r\n")] = 0;
-        fm_audio_output(outdev, sizeof outdev);
+        if (fm_audio_pipe_mode()) outdev[0] = 0;
+        else fm_audio_output(outdev, sizeof outdev);
         if (fm_audio_start(capdev, outdev) != 0) {
+            fprintf(stderr, "fm: audio relay failed on %s\n", capdev);
             guest_reply(reply_ptr, reply_cap, "error\tCould not start FM audio\n");
             return 0;
         }
+        fprintf(stderr, "fm: audio relay on %s via %s\n", capdev,
+                fm_audio_pipe_mode() ? "guest PCM pipe" : outdev);
         guest_reply(reply_ptr, reply_cap, "ok\n");
         return 0;
     }

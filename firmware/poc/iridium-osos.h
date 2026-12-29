@@ -18,6 +18,7 @@
 #include <unistd.h>
 
 #include "iridium-osos-art.h"
+#include "../runner/battery_anchor.h"
 
 /* Right-pane icon ids. */
 enum ir_osos_icon {
@@ -125,12 +126,17 @@ static __attribute__((unused)) void ir_osos_battery_state(int *pct, int *mark)
         finish = 0;
         source = 0;
     }
+    /* The finish anchor scales the percent only: the plug still needs the
+     * full latch, the finish mark, or a raw 100 % on a charge source. */
+    int raw_pct = *pct;
+    if (!full && !finish)
+        *pct = podium_full_scaled(*pct, podium_full_anchor(b, 0));
     if (full || finish) {
         *pct = 100;
         *mark = IR_BATT_PLUG;
-    } else if (*pct >= 100 && source) {
+    } else if (raw_pct >= 100 && source) {
         *mark = IR_BATT_PLUG;
-    } else if (*pct < 100 && source) {
+    } else if (source) {
         *mark = IR_BATT_BOLT;
     }
 }

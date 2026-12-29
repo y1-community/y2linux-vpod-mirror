@@ -83,6 +83,9 @@ VPOD_FAT_BYTES=4096
 # 7000 MiB. podium-conduit's MIN_CARD_MB is the same number.
 MIN_CARD_MB=${IRIDIUM_SPLIT_MIN_CARD_MB:-7000}
 MIN_SIDE=${IRIDIUM_SPLIT_MIN_SIDE:-1048576}  # the vPod side's minimum, 512 MB (sectors)
+# The iPod disk's own MBR partition entry is 32-bit: the vPod side can address at
+# most 2 TiB - 16 MiB. Larger cards give the rest to Y2Linux.
+MAX_VPOD=$((0xFFFFFFFF - HEAD))
 # Single-firmware packages ask for "min": Linux gets exactly linux_min() and
 # the rest of the card goes to the vPod drive (podium-conduit card_setup_wizard).
 
@@ -168,7 +171,7 @@ card_sectors() {
 
 # "START SIZE TYPE" of partition N from the card's table.
 part() {
-    sfdisk -d "$CARD" 2>/dev/null | sed -n "s/^[^:]*$1 *: *start= *\([0-9]*\), *size= *\([0-9]*\), *type= *\([0-9a-fA-F]*\).*/\1 \2 \3/p" | head -n 1
+    sfdisk -d "$CARD" 2>/dev/null | sed -n "s/^[^:]*$1 *: *start= *\([0-9]*\), *size= *\([0-9]*\), *type= *\([^, ]*\).*/\1 \2 \3/p" | head -n 1
 }
 
 # The current layout: L_START L_SIZE B (the boundary: vPod start) END.
@@ -216,12 +219,16 @@ boundary() {
     else
         case $pct in ''|*[!0-9]*) die "PERCENT must be a number or min";; esac
         [ "$pct" -ge 5 ] && [ "$pct" -le 95 ] || die "PERCENT must be 5-95 or min"
-        # awk: sectors times percent can pass 2^31
+        # awk in double precision: sectors times percent can pass 2^31, and
+        # mawk's %d saturates at 2^31-1 (which made 4 TB/8 TB shares wrong).
         nb=$(awk -v e="$END" -v s="$L_START" -v p="$pct" -v a=$ALIGN \
-            'BEGIN { n = e - (e - s) * p / 100; printf "%d", int(n / a) * a }')
+            'BEGIN { n = e - (e - s) * p / 100; printf "%.0f", int(n / a) * a }')
         [ $((nb - L_START)) -ge "$keep" ] || nb=$(( (L_START + keep + ALIGN - 1) / ALIGN * ALIGN ))
     fi
     [ $((END - nb)) -ge $MIN_SIDE ] || nb=$(( (END - MIN_SIDE) / ALIGN * ALIGN ))
+    if [ $((END - nb)) -gt "$MAX_VPOD" ]; then
+        nb=$(( (END - MAX_VPOD + ALIGN - 1) / ALIGN * ALIGN ))
+    fi
     echo "$nb"
 }
 
@@ -293,6 +300,7 @@ step_table() {
     nb=$1
     sfdisk -d "$CARD" > "$STATE/table.old" || die "reading the partition table failed"
     awk -v ls="$L_START" -v nb="$nb" -v end="$END" '
+        BEGIN { CONVFMT = "%.0f"; OFMT = "%.0f" }
         /start=/ && n == 0 { sub(/size= *[0-9]+/, "size=" (nb - ls)); n++; print; next }
         /start=/ && n == 1 { sub(/start= *[0-9]+/, "start=" nb); sub(/size= *[0-9]+/, "size=" (end - nb)); n++; print; next }
         { print }' "$STATE/table.old" > "$STATE/table.new"
@@ -344,10 +352,16 @@ factory)
     [ -x "$MKEXFAT" ] || die "mkfs.exfat is missing ($MKEXFAT)"
     not_mounted
     END=$(( ($(card_sectors) / ALIGN) * ALIGN ))
+    [ "$END" -le $((0xFFFFFFFF)) ] || END=$(( (END - 33) / ALIGN * ALIGN ))
     [ "$END" -gt $((ALIGN * 2)) ] || die "card is too small"
     size=$((END - ALIGN))
-    printf 'label: dos\nstart=%d, size=%d, type=7\n' "$ALIGN" "$size" |
-        sfdisk -q "$CARD" || die "partitioning failed"
+    if [ "$END" -gt $((0xFFFFFFFF)) ]; then
+        printf 'label: gpt\nstart=%d, size=%d, type=EBD0A0A2-B9E5-4433-87C0-68B6B72699C7, name="Y2LINUX"\n' \
+            "$ALIGN" "$size" | sfdisk -q "$CARD" || die "partitioning failed"
+    else
+        printf 'label: dos\nstart=%d, size=%d, type=7\n' "$ALIGN" "$size" |
+            sfdisk -q "$CARD" || die "partitioning failed"
+    fi
     if [ -b "$CARD" ]; then
         blockdev --rereadpt "$CARD" 2>/dev/null || partx -u "$CARD" 2>/dev/null || :
         part_ready "${CARD}p1" || die "the card's new partition did not appear"
@@ -384,7 +398,8 @@ factory)
     if [ -n "$p1" ] && [ -n "$p2" ]; then
         set -- $p1; l_s=$1 l_sz=$2
         set -- $p2; b=$1 p2_t=$3
-        if [ "$p2_t" = "da" ] && [ "$b" = "$((l_s + l_sz))" ]; then
+        if { [ "$p2_t" = "da" ] || [ "$(echo "$p2_t" | tr a-f A-F)" = "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7" ]; } &&
+            [ "$b" = "$((l_s + l_sz))" ]; then
             echo "split $mb"
             exit 0
         fi
@@ -411,6 +426,8 @@ stage)
     not_mounted
     L_START=$ALIGN
     END=$(( ($(card_sectors) / ALIGN) * ALIGN ))
+    # A GPT needs the last 33 sectors for its backup table; keep the end aligned.
+    [ "$END" -le $((0xFFFFFFFF)) ] || END=$(( (END - 33) / ALIGN * ALIGN ))
     [ $((END / 2048)) -ge "$MIN_CARD_MB" ] && [ "$END" -gt $((L_START + MIN_SIDE * 2)) ] ||
         die "this card is too small: use a microSD card with 8 GB or more"
     nb=$(boundary "$pct") || exit 1
@@ -419,8 +436,14 @@ stage)
     [ "$v_sz" -ge $((HEAD + 65536)) ] || die "vPod side too small"
 
     say "staging card: Y2Linux $((l_sz / 2048)) MB, vPod $((v_sz / 2048)) MB"
-    printf 'label: dos\nstart=%d, size=%d, type=c\nstart=%d, size=%d, type=da\n' \
-        "$L_START" "$l_sz" "$nb" "$v_sz" | sfdisk -q "$CARD" || die "partitioning failed"
+    if [ "$END" -gt $((0xFFFFFFFF)) ]; then
+        # DOS partition entries hold 32-bit LBAs; 4 TB and 8 TB cards need GPT.
+        printf 'label: gpt\nstart=%d, size=%d, type=EBD0A0A2-B9E5-4433-87C0-68B6B72699C7, name="Y2LINUX"\nstart=%d, size=%d, type=EBD0A0A2-B9E5-4433-87C0-68B6B72699C7, name="vPod"\n' \
+            "$L_START" "$l_sz" "$nb" "$v_sz" | sfdisk -q "$CARD" || die "partitioning failed"
+    else
+        printf 'label: dos\nstart=%d, size=%d, type=c\nstart=%d, size=%d, type=da\n' \
+            "$L_START" "$l_sz" "$nb" "$v_sz" | sfdisk -q "$CARD" || die "partitioning failed"
+    fi
     [ -b "$CARD" ] && { blockdev --rereadpt "$CARD" 2>/dev/null || partx -u "$CARD" 2>/dev/null || :; }
 
     # 1. Format Partition 1 (Y2LINUX FAT32 for Linux apps & documents).
