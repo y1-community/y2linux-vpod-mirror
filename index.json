@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "generated_at": "2027-01-01T02:57:28Z",
+  "generated_at": "2027-01-01T11:24:19Z",
   "source_repo": "ryan-specter/y2linux-vpod",
   "source_fallback_repo": "",
   "mirror_repo": "y1-community/y2linux-vpod-mirror",
@@ -84,7 +84,7 @@
           "model": "Y2",
           "type": "Stock",
           "size": 596913336,
-          "sha256": "b6a7942feb368a3a61bedc19a2b57428d4f67f6487c01afb5403c2be96b74aca",
+          "sha256": "5c51b8ed5a68cd2e65dcb278193d583cbae902ad134d2b30ec5a366bc14a936b",
           "url": "https://github.com/y1-community/y2linux-vpod-mirror/releases/download/0.9.0/rom_y2-windows.zip",
           "fallback_url": "https://github.com/ryan-specter/y2linux-vpod-mirror/releases/download/0.9.0/rom_y2-windows.zip"
         },
@@ -95,7 +95,7 @@
           "model": "Y2",
           "type": "Stock",
           "size": 482006376,
-          "sha256": "dc8218a460970d73d86f8285469cbba75d9d1f9befe632e9d9fb549a27286075",
+          "sha256": "313b4c91fda3e93577e4647ea33725af1aa46cbc6ed6e627f427b504aaa190ba",
           "url": "https://github.com/y1-community/y2linux-vpod-mirror/releases/download/0.9.0/rom_y2-windows-legacy.zip",
           "fallback_url": "https://github.com/ryan-specter/y2linux-vpod-mirror/releases/download/0.9.0/rom_y2-windows-legacy.zip"
         },
@@ -106,7 +106,7 @@
           "model": "Y2",
           "type": "Stock",
           "size": 708850574,
-          "sha256": "fdd0be9b6bbe1d4aad306ccefc3b0b5a1f5457af4aa36a5f1e730556f9d88f17",
+          "sha256": "37e2251995cdd9210dca8bfefa2f58d00170970916b86bf352988139d0fa9655",
           "url": "https://github.com/y1-community/y2linux-vpod-mirror/releases/download/0.9.0/rom_y2-linux.zip",
           "fallback_url": "https://github.com/ryan-specter/y2linux-vpod-mirror/releases/download/0.9.0/rom_y2-linux.zip"
         },
@@ -117,7 +117,7 @@
           "model": "Y2",
           "type": "Stock",
           "size": 533753644,
-          "sha256": "c009aa2926a7cf71059cdaa010a46eb889b0f3168c1844b79d21583e21f53a2f",
+          "sha256": "0553473514b686213c8c536b255f4bc94cd59c4cf076762168301ddf08275fbd",
           "url": "https://github.com/y1-community/y2linux-vpod-mirror/releases/download/0.9.0/rom_y2-linux-arm64.zip",
           "fallback_url": "https://github.com/ryan-specter/y2linux-vpod-mirror/releases/download/0.9.0/rom_y2-linux-arm64.zip"
         },
@@ -128,7 +128,7 @@
           "model": "Y2",
           "type": "Stock",
           "size": 480420657,
-          "sha256": "e88381701d6f5674cff5cd0e5700a9f9c30e5d4f6a0332845758eafe39450fb2",
+          "sha256": "7017d4a07bc409bada4c92efe2fb69280e40168d49f8e31c5c23173f75353d43",
           "url": "https://github.com/y1-community/y2linux-vpod-mirror/releases/download/0.9.0/rom_y2-linux-legacy.zip",
           "fallback_url": "https://github.com/ryan-specter/y2linux-vpod-mirror/releases/download/0.9.0/rom_y2-linux-legacy.zip"
         },
@@ -139,7 +139,7 @@
           "model": "Y2",
           "type": "Stock",
           "size": 516423121,
-          "sha256": "9c14e04a9feae5600a42fc5e0e599f8e3f46acbe7904b41cefc6c08b24f2f117",
+          "sha256": "091fdbd829a957c226154fd839f41e1f25514a2fbd9918e857969ab599f91687",
           "url": "https://github.com/y1-community/y2linux-vpod-mirror/releases/download/0.9.0/rom_y2-macos.zip",
           "fallback_url": "https://github.com/ryan-specter/y2linux-vpod-mirror/releases/download/0.9.0/rom_y2-macos.zip"
         }
@@ -150,7 +150,8 @@
         "vPod-Android-0.10.0.apk",
         "vPod-linux-x64-0.10.0-test.1.tar.gz",
         "vPod-macOS-universal-0.10.0.dmg",
-        "vPod-windows-x64-0.10.0-test.1.zip"
+        "vPod-windows-x64-0.10.0-test.1.zip",
+        "vPod-Y1-armv7-0.10.0-preview.20270101.zip"
       ],
       "stats_url": "https://github.com/y1-community/y2linux-vpod-mirror/releases/download/0.9.0/stats.txt"
     },
